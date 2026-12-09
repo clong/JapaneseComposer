@@ -9,6 +9,9 @@ const copy = {
     motion: 'Animation', auto: 'Natural', reduced: 'Reduced motion', off: 'Still portrait',
     audio: 'Enable audio', label: 'Your practice companion', local: 'ピカチュウ',
     note: 'A prerecorded Japanese greeting. No microphone needed.',
+    tapHint: 'Click Pikachu to say hi',
+    sparkToast: ['Pika! ✨', 'がんばろう! ⚡', 'ピカー! ✨', 'いっしょに話そう! ⚡'],
+    previewCaptionJa: 'こんにちは。一緒に日本語を練習しましょう。ゆっくりで大丈夫です。',
     previewCaption: 'Hello. Let’s practice Japanese together. Take your time. · AI-generated voice', portrait: 'Portrait mode',
     state: { idle: 'Ready when you are', listening: 'Listening to you', preparing: 'Preparing a response', speaking: 'Speaking', correction: 'Let’s practice that together', completion: 'Practice complete' } },
   ja: { preview: 'ピカチュウのあいさつ', stop: 'プレビューを停止', retry: '再読み込み',
@@ -16,6 +19,9 @@ const copy = {
     analysisFailure: 'アニメーションを利用できません。音声での会話は続けられます。',
     motion: 'アニメーション', auto: '自然な動き', reduced: '動きを減らす', off: '静止画', audio: '音声を有効にする',
     label: '練習のパートナー', local: 'Pikachu', note: '録音された日本語のあいさつです。マイクは使いません。',
+    tapHint: 'クリックであいさつ',
+    sparkToast: ['ピカー! ✨', 'がんばろう! ⚡', 'いっしょに話そう! ✨'],
+    previewCaptionJa: 'こんにちは。一緒に日本語を練習しましょう。ゆっくりで大丈夫です。',
     previewCaption: 'こんにちは。一緒に日本語を練習しましょう。ゆっくりで大丈夫です。 · AI生成音声', portrait: '静止画モード',
     state: { idle: 'いつでもどうぞ', listening: '聞いています', preparing: '返答を準備中', speaking: '話しています', correction: '一緒に練習しましょう', completion: '練習完了' } }
 };
@@ -26,14 +32,47 @@ export function createTutorAvatar({ root, audioElement, onPreferenceChange = () 
   const message = q('[data-avatar-message]'), retry = q('[data-avatar-retry]'), preview = q('[data-avatar-preview]');
   const motionSelect = q('[data-avatar-motion]');
   const enableAudio = q('[data-avatar-enable-audio]');
+  const toast = q('[data-avatar-toast]');
+  const hint = q('[data-avatar-hint]');
   const media = matchMedia('(prefers-reduced-motion: reduce)');
   const director = new TutorMotionDirector();
   let renderer = null, rendererId = '', rendererModule, pendingLoad = null, loadingId = '', failedId = '', revision = 0, disposed = false;
   let avatarId = 'pikachu', motion = 'auto', language = 'en', active = false, state = 'idle', error = '', live = false;
   let lastCaptionId = '', lastAssessmentId = '', captionText = '', captionAt = 0, lastCue = '', tick;
-  const audio = createTutorAvatarAudio({ audioElement, onLevel,
-    onChange() { if (!disposed) { if (!audio.state.active) { director.reset(); renderer?.reset(); } refreshLabels(); updateVisibility(); } }
+  let toastTimer = null, toastIndex = 0;
+
+  const audio = createTutorAvatarAudio({
+    audioElement,
+    onLevel: (level) => {
+      if (!disposed) root.style.setProperty('--avatar-level', String(Math.max(0, Math.min(1, level)).toFixed(3)));
+      onLevel(level);
+    },
+    onChange() {
+      if (!disposed) {
+        if (!audio.state.active) {
+          root.style.setProperty('--avatar-level', '0');
+          director.reset();
+          renderer?.reset();
+        }
+        refreshLabels();
+        updateVisibility();
+      }
+    }
   });
+
+  function showSparkToast() {
+    if (!toast || disposed) return;
+    const phrases = copy[language].sparkToast;
+    toast.textContent = phrases[toastIndex++ % phrases.length];
+    toast.hidden = false;
+    toast.classList.remove('is-popping');
+    void toast.offsetWidth;
+    toast.classList.add('is-popping');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      if (!disposed && toast) { toast.classList.remove('is-popping'); toast.hidden = true; }
+    }, 1350);
+  }
 
   function currentMotion() { return resolveAvatarMotion(motion, media.matches); }
   function refreshLabels() {
@@ -44,10 +83,12 @@ export function createTutorAvatar({ root, audioElement, onPreferenceChange = () 
     q('[data-avatar-subtitle]').textContent = currentMotion() === 'off' || analysisUnavailable ? c.portrait : c.local;
     q('[data-avatar-note]').textContent = c.note;
     q('[data-avatar-motion-label]').textContent = c.motion;
+    if (hint) hint.textContent = c.tapHint;
     for (const option of motionSelect.options) option.textContent = c[option.value];
     motionSelect.value = motion;
     preview.textContent = a.kind === 'preview' ? c.stop : c.preview;
     preview.disabled = live;
+    preview.classList.toggle('is-playing', a.kind === 'preview');
     retry.textContent = c.retry;
     retry.hidden = !error && !analysisUnavailable;
     enableAudio.textContent = c.audio;
@@ -56,8 +97,26 @@ export function createTutorAvatar({ root, audioElement, onPreferenceChange = () 
     if (message.textContent !== nextMessage) message.textContent = nextMessage;
     message.hidden = !message.textContent;
     q('[data-avatar-status]').textContent = c.state[a.audible ? 'speaking' : state];
-    q('[data-avatar-preview-caption]').textContent = a.kind === 'preview' ? c.previewCaption : '';
-    q('[data-avatar-preview-caption]').hidden = a.kind !== 'preview';
+    const captionEl = q('[data-avatar-preview-caption]');
+    if (captionEl) {
+      if (a.kind === 'preview') {
+        captionEl.innerHTML = '';
+        if (language === 'en') {
+          const jaLine = document.createElement('strong');
+          jaLine.lang = 'ja';
+          jaLine.textContent = c.previewCaptionJa;
+          const enLine = document.createElement('span');
+          enLine.textContent = c.previewCaption;
+          captionEl.append(jaLine, enLine);
+        } else {
+          captionEl.textContent = c.previewCaption;
+        }
+        captionEl.hidden = false;
+      } else {
+        captionEl.textContent = '';
+        captionEl.hidden = true;
+      }
+    }
     root.dataset.state = a.audible ? 'speaking' : state;
     root.style.setProperty('--avatar-accent', avatar.color);
     if (portrait.getAttribute('src') !== avatar.portrait) portrait.src = avatar.portrait;
@@ -95,7 +154,8 @@ export function createTutorAvatar({ root, audioElement, onPreferenceChange = () 
       const selectedId = avatarId;
       candidate = await createTutorAvatarRenderer(node, getTutorAvatar(selectedId), {
         signal: load.signal,
-        sample: () => ({ audible: audio.state.audible, weights: audio.sample() }),
+        sample: () => ({ audible: audio.state.audible, level: audio.state.level, weights: audio.sample() }),
+        onInteract: () => { if (!disposed && currentMotion() === 'auto') showSparkToast(); },
         onError: () => {
           if (token !== revision || disposed || load.signal.aborted || rendererId !== selectedId) return;
           error = 'graphics'; failedId = selectedId; renderer?.dispose(); renderer = null; rendererId = '';
@@ -121,7 +181,10 @@ export function createTutorAvatar({ root, audioElement, onPreferenceChange = () 
     if (audio.state.active && audio.state.mode === 'portrait') void audio.retryAnalysis();
     if (error || !renderer) { failedId = ''; void select(avatarId, true); }
   }
-  function previewClick() { if (audio.state.kind === 'preview') audio.stop(); else { void audio.preview(); director.cue('greeting', performance.now()); } }
+  function previewClick() {
+    if (audio.state.kind === 'preview') audio.stop();
+    else { void audio.preview(); director.cue('greeting', performance.now()); }
+  }
   function resumeAudio() { void audio.resume(); }
   function visibility() { director.reset(); if (!active && audio.state.kind === 'preview') audio.stop(); updateVisibility(); }
   function mediaChange() { refreshLabels(); updateVisibility(); }
@@ -174,7 +237,7 @@ export function createTutorAvatar({ root, audioElement, onPreferenceChange = () 
     },
     get diagnostics() { return { avatarId, rendererId, motion: currentMotion(), audio: audio.state, weights: audio.sample(), rendered: renderer?.articulation, stats: renderer?.stats, error }; },
     async dispose() {
-      disposed = true; revision++; clearInterval(tick);
+      disposed = true; revision++; clearInterval(tick); clearTimeout(toastTimer);
       pendingLoad?.abort(); pendingLoad = null;
       motionSelect.removeEventListener('change', changeMotion); retry.removeEventListener('click', retryLoad);
       preview.removeEventListener('click', previewClick); enableAudio.removeEventListener('click', resumeAudio);

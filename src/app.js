@@ -1099,6 +1099,7 @@ const tutorPageTitle = document.querySelector('#tutor-page-title');
 const tutorPageSubtitle = document.querySelector('#tutor-page-subtitle');
 const tutorStatus = document.querySelector('#tutor-status');
 const tutorAvatar = document.querySelector('#tutor-avatar');
+const tutorStage = document.querySelector('#tutor-stage');
 const tutorStageActivity = document.querySelector('#tutor-stage-activity');
 const tutorStageActivityLabel = document.querySelector('#tutor-stage-activity-label');
 const tutorStart = document.querySelector('#tutor-start');
@@ -1120,6 +1121,7 @@ const tutorLessonTitle = document.querySelector('#tutor-lesson-title');
 const tutorLessonSubtitle = document.querySelector('#tutor-lesson-subtitle');
 const tutorTopicLabel = document.querySelector('#tutor-topic-label');
 const tutorTopicInput = document.querySelector('#tutor-topic-input');
+const tutorTopicChips = document.querySelector('#tutor-topic-chips');
 const tutorLessonGenerate = document.querySelector('#tutor-lesson-generate');
 const tutorLessonPlan = document.querySelector('#tutor-lesson-plan');
 const tutorTranscriptTitle = document.querySelector('#tutor-transcript-title');
@@ -6306,8 +6308,56 @@ function renderTutorTranscript(copy) {
   }
   if (!turns.length && !isThinking) {
     const empty = document.createElement('div');
-    empty.className = 'tutor-empty';
-    empty.textContent = copy.tutorTranscriptEmpty;
+    empty.className = 'tutor-empty tutor-studio-welcome';
+
+    const header = document.createElement('div');
+    header.className = 'tutor-welcome-hero';
+    const jaGreeting = document.createElement('div');
+    jaGreeting.className = 'tutor-welcome-ja';
+    jaGreeting.lang = 'ja';
+    jaGreeting.innerHTML = 'いっしょに<ruby>話<rt>はな</rt></ruby>しましょう！';
+    const sub = document.createElement('p');
+    sub.className = 'tutor-welcome-copy';
+    sub.textContent = copy.tutorTranscriptEmpty;
+    header.append(jaGreeting, sub);
+
+    const phrasesWrap = document.createElement('div');
+    phrasesWrap.className = 'tutor-welcome-phrases';
+    const phrasesTitle = document.createElement('span');
+    phrasesTitle.className = 'tutor-welcome-kicker';
+    phrasesTitle.textContent = state.language === 'ja' ? '使えるフレーズ' : 'Handy starter phrases';
+    const phraseGrid = document.createElement('div');
+    phraseGrid.className = 'tutor-phrase-grid';
+    const starters = [
+      { ja: 'はじめまして', en: 'Nice to meet you' },
+      { ja: 'もう<ruby>一度<rt>いちど</rt></ruby>お<ruby>願<rt>ねが</rt></ruby>いします', en: 'One more time, please' },
+      { ja: 'ゆっくり<ruby>話<rt>はな</rt></ruby>してください', en: 'Please speak slowly' }
+    ];
+    for (const item of starters) {
+      const card = document.createElement('div');
+      card.className = 'tutor-phrase-card';
+      const jp = document.createElement('strong');
+      jp.lang = 'ja';
+      jp.innerHTML = item.ja;
+      const en = document.createElement('span');
+      en.textContent = item.en;
+      card.append(jp, en);
+      phraseGrid.appendChild(card);
+    }
+    phrasesWrap.append(phrasesTitle, phraseGrid);
+
+    const steps = document.createElement('div');
+    steps.className = 'tutor-welcome-steps';
+    const stepLabels = state.language === 'ja'
+      ? ['1. ピカチュウのあいさつを試す', '2. モードや話題を選ぶ', '3. ミッションを開始して話す']
+      : ['1. Tap Meet Pikachu for a greeting', '2. Pick a mode or quick topic above', '3. Press Start mission to speak live'];
+    for (const labelText of stepLabels) {
+      const pill = document.createElement('span');
+      pill.textContent = labelText;
+      steps.appendChild(pill);
+    }
+
+    empty.append(header, phrasesWrap, steps);
     tutorTranscript.appendChild(empty);
     if (shouldAutoScroll) {
       tutorState.transcriptShouldAutoScroll = true;
@@ -6520,15 +6570,22 @@ function renderTutorProfile(copy) {
     dimensionOrder.forEach((dimension) => {
       const signal = speakingProfile.dimensions[dimension];
       const row = document.createElement('div');
-      row.className = 'tutor-profile-row';
+      row.className = `tutor-profile-row${signal.confidence > 0 ? ' is-measured' : ''}`;
       const label = document.createElement('span');
       label.textContent = dimension.charAt(0).toUpperCase() + dimension.slice(1);
       const value = document.createElement('strong');
       value.textContent = signal.confidence > 0
         ? `${signal.level} provisional · ${signal.evidenceCount} samples`
         : `${signal.level} \u00b7 baseline needed`;
+      const meter = document.createElement('div');
+      meter.className = 'tutor-profile-meter';
+      meter.setAttribute('aria-hidden', 'true');
+      const fill = document.createElement('span');
+      fill.style.width = signal.confidence > 0 ? `${Math.max(14, Math.round((signal.score || 0.25) * 100))}%` : '0%';
+      meter.appendChild(fill);
       row.appendChild(label);
       row.appendChild(value);
+      row.appendChild(meter);
       tutorProfile.appendChild(row);
     });
     return;
@@ -7348,6 +7405,14 @@ function renderTutor() {
   }
   const sessionActive = Boolean(tutorState.currentSession)
     && ['connecting', 'listening', 'thinking', 'speaking'].includes(tutorState.status);
+  if (tutorStage) {
+    tutorStage.dataset.sessionLive = String(sessionActive);
+  }
+  tutorTopicChips?.querySelectorAll('[data-topic-preset]').forEach((chip) => {
+    const active = Boolean(tutorState.topic) && chip.dataset.topicPreset === tutorState.topic;
+    chip.classList.toggle('is-active', active);
+    chip.setAttribute('aria-pressed', String(active));
+  });
   if (tutorHandoff) {
     setElementText(tutorHandoff, tutorState.controlPending || tutorLiveHandoff.pending ? copy.tutorHandoffPending : copy.tutorHandoff);
     tutorHandoff.title = copy.tutorHandoffHint;
@@ -11275,6 +11340,20 @@ function bindEvents() {
 
   tutorTopicInput?.addEventListener('input', () => {
     tutorState.topic = tutorTopicInput.value.trim();
+    if (tutorState.lessonPlan && tutorState.lessonPlan.topic !== tutorState.topic) {
+      tutorState.lessonPlan = null;
+    }
+    renderTutor();
+  });
+
+  tutorTopicChips?.addEventListener('click', (event) => {
+    const button = event.target instanceof Element
+      ? event.target.closest('[data-topic-preset]')
+      : null;
+    if (!(button instanceof HTMLElement) || tutorState.status === 'planning') return;
+    const preset = button.dataset.topicPreset || '';
+    tutorState.topic = tutorState.topic === preset ? '' : preset;
+    if (tutorTopicInput) tutorTopicInput.value = tutorState.topic;
     if (tutorState.lessonPlan && tutorState.lessonPlan.topic !== tutorState.topic) {
       tutorState.lessonPlan = null;
     }
