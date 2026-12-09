@@ -753,15 +753,24 @@ export function AppShell() {
                 </section>
 
                 <div className="tutor-topic-bar">
-                  <label className="sr-only" htmlFor="tutor-topic-input" id="tutor-topic-label">Practice topic</label>
-                  <TextField.Root id="tutor-topic-input" size="3" className="tutor-topic-input" placeholder="Optional topic: restaurant ordering, weekend plans, て-form">
-                    <TextField.Slot><ReaderIcon aria-hidden="true" className="field-icon" /></TextField.Slot>
-                  </TextField.Root>
-                  <ActionButton id="tutor-lesson-generate" label="Update mission" icon={RocketIcon} variant="surface" className="ghost" />
+                  <div className="tutor-topic-input-row">
+                    <label className="sr-only" htmlFor="tutor-topic-input" id="tutor-topic-label">Practice topic</label>
+                    <TextField.Root id="tutor-topic-input" size="3" className="tutor-topic-input" placeholder="Optional topic: restaurant ordering, weekend plans, て-form">
+                      <TextField.Slot><ReaderIcon aria-hidden="true" className="field-icon" /></TextField.Slot>
+                    </TextField.Root>
+                    <ActionButton id="tutor-lesson-generate" label="Update mission" icon={RocketIcon} variant="surface" className="ghost" />
+                  </div>
+                  <div className="tutor-topic-chips" id="tutor-topic-chips" role="group" aria-label="Quick topic suggestions">
+                    <button type="button" className="tutor-topic-chip" data-topic-preset="Ordering coffee and pastries at a cafe"><span>カフェ</span> Cafe ordering</button>
+                    <button type="button" className="tutor-topic-chip" data-topic-preset="Talking about weekend plans with a friend"><span>週末</span> Weekend plans</button>
+                    <button type="button" className="tutor-topic-chip" data-topic-preset="Natural self-introduction and hobbies"><span>自己紹介</span> Self-intro</button>
+                    <button type="button" className="tutor-topic-chip" data-topic-preset="Making polite requests using て-form"><span>て形</span> て-form</button>
+                    <button type="button" className="tutor-topic-chip" data-topic-preset="Asking for train directions in Tokyo"><span>駅で</span> Directions</button>
+                  </div>
                 </div>
 
               <div className="tutor-layout tutor-session-layout">
-                <section className="tutor-stage" aria-labelledby="tutor-page-title">
+                <section className="tutor-stage" id="tutor-stage" data-session-live="false" aria-labelledby="tutor-page-title">
                   <div className="tutor-current-objective">
                     <span id="tutor-current-phase">Ready</span>
                     <strong id="tutor-current-goal">Start today's mission</strong>
@@ -774,16 +783,25 @@ export function AppShell() {
                       <div><strong data-avatar-name="">Pikachu</strong><span data-avatar-subtitle="">ピカチュウ</span></div>
                     </div>
                     <div className="tutor-avatar-scene" data-avatar-stage="">
+                      <div className="tutor-avatar-ambience" aria-hidden="true">
+                        <span className="tutor-avatar-sunbeam" />
+                        <span className="tutor-avatar-halo" />
+                      </div>
                       <img className="tutor-avatar-poster" data-avatar-portrait="" src="./assets/tutor/pikachu.webp" alt="Pikachu" />
                       <span className="tutor-avatar-ground" aria-hidden="true" />
-                      <div className="tutor-avatar-presence"><i aria-hidden="true" /><span data-avatar-status="">Ready when you are</span></div>
+                      <div className="tutor-avatar-toast" data-avatar-toast="" aria-live="polite" hidden />
+                      <span className="tutor-avatar-hint" data-avatar-hint="" aria-hidden="true">Click Pikachu to say hi</span>
+                      <div className="tutor-avatar-presence">
+                        <span className="tutor-avatar-wave" aria-hidden="true"><i /><i /><i /><i /></span>
+                        <span data-avatar-status="">Ready when you are</span>
+                      </div>
                     </div>
                     <p className="tutor-avatar-message" data-avatar-message="" role="status" hidden />
                     <button type="button" className="tutor-avatar-secondary" data-avatar-retry="" hidden>Reload character</button>
                     <button type="button" className="tutor-avatar-secondary" data-avatar-enable-audio="" hidden>Enable audio</button>
                     <div className="tutor-avatar-options">
                       <button type="button" className="tutor-avatar-preview" data-avatar-preview="">Meet Pikachu</button>
-                      <label><span className="sr-only" data-avatar-motion-label="">Animation</span>
+                      <label className="tutor-avatar-motion-shell"><span className="sr-only" data-avatar-motion-label="">Animation</span>
                         <select data-avatar-motion="" defaultValue="auto"><option value="auto">Natural</option><option value="reduced">Reduced motion</option><option value="off">Still portrait</option></select>
                       </label>
                     </div>
