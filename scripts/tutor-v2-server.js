@@ -637,6 +637,8 @@ export function createTutorV2Service({
 
   const controllers = new Map();
   const reassessments = new Map();
+  const backgroundTasks = new Set();
+  let closing = false;
   const learningStore = createTutorLearningStore({ quote: sqlString,
     query: async sql => parseSqliteJson(await runSqlite(workspaceDbPath, sql, { json: true })),
     execute: sql => runSqlite(workspaceDbPath, sql) });
@@ -645,9 +647,10 @@ export function createTutorV2Service({
   let lastPruneAt = 0;
 
   function runBackground(promise, label) {
-    Promise.resolve(promise).catch((error) => {
+    const task = Promise.resolve(promise).catch((error) => {
       logger.warn?.(`[tutor-v2] ${label} failed`, error?.message || error);
-    });
+    }).finally(() => backgroundTasks.delete(task));
+    backgroundTasks.add(task);
   }
 
   function safeUnlinkAudio(storagePath) {
@@ -1849,7 +1852,7 @@ export function createTutorV2Service({
         controller.directorStatus = 'assessing';
         controller.processingTurnId = turnId;
         controller.updatedAt = Date.now();
-        void (async () => {
+        runBackground((async () => {
           await assessTurn(controller, {
             turnId,
             transcript,
@@ -1878,7 +1881,7 @@ export function createTutorV2Service({
               max_output_tokens: 300
             }
           });
-        });
+        }), 'finish directed turn');
       }
     }
     if (event.type === 'response.output_audio_transcript.done' || event.type === 'response.audio_transcript.done') {
@@ -1949,7 +1952,7 @@ export function createTutorV2Service({
   }
 
   function scheduleSideband(controller, callId, attempt = 0, delayMs = SIDEBAND_INITIAL_DELAY_MS) {
-    if (!callId || !apiKey || controller.status !== 'active') return;
+    if (closing || !callId || !apiKey || controller.status !== 'active') return;
     clearSidebandRetry(controller);
     controller.callId = callId;
     controller.sidebandAttempt = attempt;
@@ -3783,6 +3786,8 @@ export function createTutorV2Service({
   }
 
   async function close() {
+    closing = true;
+    controllers.forEach(clearSidebandRetry);
     await Promise.allSettled(reassessments.values());
     await Promise.allSettled(Array.from(controllers.values())
       .filter((controller) => controller.liveDirector)
@@ -3792,12 +3797,15 @@ export function createTutorV2Service({
         await controller.pendingDiagnosticWrites;
         controller.liveAudio?.clear();
       }));
-    controllers.forEach((controller) => {
-      clearSidebandRetry(controller);
-      if (controller.ws) {
-        try { controller.ws.close(); } catch (error) { /* Ignore shutdown errors. */ }
-      }
-    });
+    // Both session.closed and the socket close handler can enqueue final writes.
+    await Promise.allSettled(Array.from(controllers.values(), ({ ws }) => {
+      if (!ws || ws.readyState === WebSocket.CLOSED) return;
+      return new Promise((resolve) => {
+        ws.once('close', resolve);
+        ws.close();
+      });
+    }));
+    while (backgroundTasks.size) await Promise.allSettled(backgroundTasks);
     controllers.clear();
   }
 

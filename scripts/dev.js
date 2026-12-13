@@ -137,6 +137,9 @@ const TUTOR_AUDIO_MAX_BYTES = Math.max(
   1024 * 1024,
   Number(process.env.TUTOR_AUDIO_MAX_BYTES) || TUTOR_STORAGE_LIMITS.maxAudioBytes
 );
+// The client sends fallback recordings as base64 alongside session metadata.
+const MAX_TUTOR_SYNC_BYTES = MAX_JSON_BODY_BYTES
+  + 4 * Math.ceil(Math.min(TUTOR_AUDIO_MAX_BYTES, TUTOR_STORAGE_LIMITS.maxAudioBytes) / 3);
 const AUTH_AUDIT_THROTTLE_MS = Math.max(1000, Number(process.env.AUTH_AUDIT_THROTTLE_MS || '5000'));
 const NOISY_AUTH_PATHS = new Set(['/api/auth/session', '/api/workspace']);
 const authAuditEventLogState = new Map();
@@ -215,7 +218,7 @@ async function ensureLocalDictionaryAvailable() {
 
   if (!await pathExists(localRawDictionaryPath)) {
     console.log('Local JMdict files missing. Downloading JMdict_e.gz...');
-    const response = await fetchWithTimeout(jmdictDownloadUrl, {}, 30000);
+    const response = await fetch(jmdictDownloadUrl, { signal: AbortSignal.timeout(30000) });
     if (!response.ok) {
       throw new Error(`JMdict download failed with status ${response.status}`);
     }
@@ -426,6 +429,7 @@ debug(localDictionary ? 'Local dictionary loaded.' : 'Local dictionary not found
 
 const shouldBuildOnStart = process.env.BUILD_ON_START === '1'
   || (process.env.NODE_ENV !== 'production' && process.env.BUILD_ON_START !== '0')
+  || !(await pathExists(path.join(distDir, '.build-complete')))
   || !(await pathExists(path.join(distDir, 'index.html')));
 if (shouldBuildOnStart) {
   debug('Running build script...');
@@ -827,7 +831,7 @@ async function handleHttpRequest(req, res) {
       }
     }
     if (req.method === 'PUT') {
-      const body = await readJsonBody(req);
+      const body = await readJsonBody(req, MAX_TUTOR_SYNC_BYTES);
       try {
         const tutorState = await writeUserTutorState(workspaceDbPath, user.id, body || {});
         writeJson(res, 200, { ok: true, ...tutorState });

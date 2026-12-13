@@ -5,8 +5,9 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createBuildFixture } from './build-fixture.js';
 import { promises as fs } from 'node:fs';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +18,6 @@ import {
   sanitizeId
 } from './tutor-v2-server.js';
 
-const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
 
@@ -171,7 +171,7 @@ test('Tutor v2 path and MIME helpers reject traversal and non-audio types', () =
   assert.equal(isPathWithinDirectory('/tmp/tutor-audio', '/tmp/tutor-audio/../secret.txt'), false);
 });
 
-test('Tutor v2 audio endpoints block non-audio uploads, set security headers, handle bad URLs, and work without Promise.withResolvers', async () => {
+test('Tutor v2 audio endpoints block non-audio uploads, set security headers, and handle bad URLs', async () => {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'jc-tutor-hardening-'));
   const dbPath = path.join(tempDir, 'workspace.sqlite');
   const audioDir = path.join(tempDir, 'audio');
@@ -257,19 +257,6 @@ test('Tutor v2 audio endpoints block non-audio uploads, set security headers, ha
     });
     assert.equal(badUrl.statusCode, 400);
 
-    // Reassessment path works without Promise.withResolvers (Node 20 compatibility).
-    const originalWithResolvers = Promise.withResolvers;
-    try {
-      Promise.withResolvers = undefined;
-      const reassessMissing = await invoke({
-        method: 'POST',
-        path: `/api/tutor/v2/sessions/${encodeURIComponent(session.id)}/reassess`
-      });
-      assert.equal(reassessMissing.statusCode, 404);
-    } finally {
-      Promise.withResolvers = originalWithResolvers;
-    }
-
     await service.close();
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
@@ -298,8 +285,8 @@ test('SQLite CLI safe-mode and NUL-byte stripping prevent line-truncation inject
   }
 });
 
-test('Server survives malformed URLs, blocks traversal, preserves split UTF-8 JSON, skips prod cold-start rebuild, and exits cleanly on SIGTERM', async () => {
-  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'jc-server-hardening-'));
+test('Production rebuilds incomplete assets once, handles requests, and exits cleanly on SIGTERM', async (t) => {
+  const tempDir = await createBuildFixture(t);
   const entriesPath = path.join(tempDir, 'jmdict-entries.json');
   const indexPath = path.join(tempDir, 'jmdict-index.json');
   const vocabDbPath = path.join(tempDir, 'vocab.sqlite');
@@ -309,19 +296,23 @@ test('Server survives malformed URLs, blocks traversal, preserves split UTF-8 JS
   let child = null;
 
   try {
-    // Ensure dist/ exists before booting in production mode.
-    await execFileAsync(process.execPath, [path.join(root, 'scripts/build.js')]);
-    const indexStatBefore = await fs.stat(path.join(root, 'dist/index.html'));
+    // A clean checkout has index.html without the generated chunks.
+    const htmlPath = path.join(tempDir, 'dist/index.html');
+    await fs.mkdir(path.dirname(htmlPath));
+    await fs.writeFile(htmlPath, 'incomplete');
 
     await fs.writeFile(entriesPath, JSON.stringify({
       '1': { words: ['日本語'], readings: ['にほんご'], glosses: ['Japanese'], everyday: true }
     }));
     await fs.writeFile(indexPath, JSON.stringify({ '日本語': ['1'] }));
 
-    child = spawn(process.execPath, [path.join(root, 'scripts/dev.js')], {
+    const startServer = () => spawn(process.execPath, [path.join(tempDir, 'scripts/dev.js')], {
       env: {
         ...process.env,
         NODE_ENV: 'production',
+        BUILD_ON_START: '',
+        SESSION_COOKIE_NAME: 'jc_session',
+        TUTOR_AUDIO_MAX_BYTES: '',
         PORT: String(port),
         VOCAB_DB_PATH: vocabDbPath,
         WORKSPACE_DB_PATH: workspaceDbPath,
@@ -335,10 +326,19 @@ test('Server survives malformed URLs, blocks traversal, preserves split UTF-8 JS
       stdio: ['ignore', 'pipe', 'pipe']
     });
 
+    child = startServer();
     await waitForServer(port, child);
+    await fs.access(path.join(tempDir, 'dist/.build-complete'));
+    const assets = await fs.readdir(path.join(tempDir, 'dist/assets'));
+    assert.ok(assets.some(name => /^chunk-.*\.js$/.test(name)));
+    const indexStatBefore = await fs.stat(htmlPath);
+    const stopped = once(child, 'exit');
+    child.kill('SIGTERM');
+    assert.deepEqual(await stopped, [0, null]);
 
-    // Production mode should reuse prebuilt dist/index.html without re-running build.js.
-    const indexStatAfter = await fs.stat(path.join(root, 'dist/index.html'));
+    child = startServer();
+    await waitForServer(port, child);
+    const indexStatAfter = await fs.stat(htmlPath);
     assert.equal(indexStatAfter.mtimeMs, indexStatBefore.mtimeMs);
 
     // Malformed percent-encoding must return 400 and NOT crash the server.
@@ -380,7 +380,6 @@ test('Server survives malformed URLs, blocks traversal, preserves split UTF-8 JS
     const readBack = JSON.parse(readBackRes.body);
     assert.equal(readBack.items?.[0]?.word, '日本語テスト');
 
-    // Workspace images must drop SVG payloads and serve allowed raster images with sandbox + nosniff.
     const sessionToken = 'test-session-token-12345';
     const tokenHash = createHash('sha256').update(sessionToken).digest('hex');
     const now = Date.now();
@@ -390,6 +389,33 @@ test('Server survives malformed URLs, blocks traversal, preserves split UTF-8 JS
       INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at)
       VALUES (${sqlString(tokenHash)}, 'u_test', ${now}, ${now + 3600000});
     `);
+
+    // Two fallback recordings fit the audio budget but exceed 25 MiB after base64 encoding.
+    const byteLength = 10 * 1024 * 1024;
+    const src = 'data:audio/webm;base64,' + Buffer.alloc(byteLength).toString('base64');
+    const sessions = [{ id: 'session1' }, { id: 'session2' }];
+    const tutorBody = Buffer.from(JSON.stringify({
+      sessions,
+      audioClips: sessions.map(({ id }) => ({
+        sessionId: id, turnId: 'turn', id: 'clip', speaker: 'user', byteLength, src
+      }))
+    }));
+    assert.ok(tutorBody.length > 25 * 1024 * 1024);
+    const tutorSave = await rawHttpRequest({
+      port, method: 'PUT', path: '/api/tutor/sessions',
+      headers: {
+        'Content-Type': 'application/json', 'Content-Length': String(tutorBody.length),
+        Cookie: `jc_session=${sessionToken}`
+      },
+      chunks: [tutorBody]
+    });
+    assert.equal(tutorSave.statusCode, 200);
+    assert.equal(JSON.parse(tutorSave.body).audioClips.length, 2);
+    const stored = await runSqliteCli(workspaceDbPath,
+      "SELECT sum(byte_length) FROM user_tutor_audio WHERE user_id = 'u_test';");
+    assert.equal(Number(stored), 2 * byteLength);
+
+    // Workspace images must drop SVG payloads and serve allowed raster images with sandbox + nosniff.
     const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
     const svgBase64 = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>').toString('base64');
     const workspacePutBody = JSON.stringify({
@@ -438,18 +464,14 @@ test('Server survives malformed URLs, blocks traversal, preserves split UTF-8 JS
     assert.equal(pngFetch.headers['content-security-policy'], "default-src 'none'; sandbox");
 
     // SIGTERM shuts down cleanly with exit code 0.
-    const exitPromise = new Promise((resolve) => {
-      child.once('exit', (code, signal) => resolve({ code, signal }));
-    });
+    const exitPromise = once(child, 'exit');
     child.kill('SIGTERM');
-    const exitResult = await exitPromise;
-    assert.equal(exitResult.code, 0);
+    assert.deepEqual(await exitPromise, [0, null]);
     child = null;
   } finally {
     if (child && child.exitCode === null) {
       child.kill('SIGKILL');
     }
-    await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
 

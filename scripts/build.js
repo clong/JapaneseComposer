@@ -99,4 +99,6 @@ try {
   await fs.rm(tempUiBundlePath, { force: true });
 }
 
+// Only a finished build has all the chunks imported by app.js.
+await fs.writeFile(path.join(distDir, '.build-complete'), buildTimestamp);
 console.log('Build complete.');
