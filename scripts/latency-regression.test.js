@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import http from 'node:http';
+import { once } from 'node:events';
+import { fetchWithTimeout } from './fetch-with-timeout.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, '..');
@@ -10,6 +13,22 @@ const root = path.resolve(__dirname, '..');
 async function readSource(relativePath) {
   return await fs.readFile(path.join(root, relativePath), 'utf8');
 }
+
+test('upstream deadline cancels a stalled JSON body after headers arrive', { timeout: 5000 }, async (t) => {
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.write('{"partial":');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  const response = await fetchWithTimeout(`http://127.0.0.1:${server.address().port}/`, {}, 500);
+  assert.equal(response.status, 200);
+  await assert.rejects(response.json(), error => ['AbortError', 'TimeoutError'].includes(error.name));
+});
 
 test('client dictionary lookups use cooldowns and a concurrency cap', async () => {
   const source = await readSource('src/app.js');

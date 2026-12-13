@@ -5,6 +5,7 @@ import { promises as fs } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { fetchWithTimeout } from './fetch-with-timeout.js';
 import { createReadingApi } from './reading-api.js';
 import { READING_TABLE_SQL } from './reading-store.js';
 import * as sqliteDb from './sqlite-db.js';
@@ -591,19 +592,6 @@ function cacheAndWriteEmptyLookup(res, normalizedKeyword, status, reason) {
     logLookupDebug(reason, { normalized: normalizedKeyword, status: lookupStatus });
   }
   writeJson(res, 200, body);
-}
-
-async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetch(url, {
-      ...options,
-      signal: controller.signal
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
 }
 
 function writeJson(res, statusCode, payload, headers = {}) {
@@ -1551,7 +1539,7 @@ async function handleHttpRequest(req, res) {
       writeJson(res, 200, responseBody);
       return;
     } catch (error) {
-      const statusCode = error?.name === 'AbortError' ? 504 : 502;
+      const statusCode = ['AbortError', 'TimeoutError'].includes(error?.name) ? 504 : 502;
       writeJson(res, statusCode, { error: 'Translation failed' });
       return;
     }
