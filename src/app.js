@@ -1880,27 +1880,13 @@ function initKuromoji() {
         return;
       }
       kuromojiTokenizer = tokenizer;
+      if (state.mode === 'read' && state.showFurigana) {
+        schedulePreviewRender();
+      }
       resolve(tokenizer);
     });
   }));
   return kuromojiInitPromise;
-}
-
-function maybeInitializeKuromojiForPreview() {
-  if (
-    kuromojiTokenizer
-    || kuromojiInitPromise
-    || state.mode !== 'read'
-    || !state.showFurigana
-    || !hasJapaneseChars(state.text)
-  ) {
-    return;
-  }
-  void initKuromoji().then((tokenizer) => {
-    if (tokenizer) {
-      schedulePreviewRender();
-    }
-  });
 }
 
 async function resolveReadingForToken(token) {
@@ -4995,6 +4981,10 @@ function renderPreview() {
     placeholder.textContent = i18n[state.language].previewEmpty;
     preview.appendChild(placeholder);
     return;
+  }
+
+  if (state.mode === 'read' && state.showFurigana && !kuromojiInitPromise && hasJapaneseChars(state.text)) {
+    void initKuromoji();
   }
 
   const lines = state.text.split('\n');
@@ -11188,13 +11178,15 @@ function bindEvents() {
     clearActiveHover();
     hideTooltip();
     hideSelectionTooltip();
-    maybeInitializeKuromojiForPreview();
+    schedulePreviewRender();
   });
 
   furiganaToggle.addEventListener('click', () => {
     state.showFurigana = !state.showFurigana;
     renderUI();
-    maybeInitializeKuromojiForPreview();
+    if (state.mode === 'read') {
+      schedulePreviewRender();
+    }
   });
 
   vocabToggle.addEventListener('click', () => {
