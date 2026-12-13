@@ -196,6 +196,27 @@ test('SQLite JMdict index matches in-memory Japanese exact/prefix and English gl
   assert.equal(await isJmDictSqliteCurrent(dbPath, entriesPath, indexPath), false);
 });
 
+test('legacy JMdict stays current until the raw dictionary is available for a metadata upgrade', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'jc-legacy-dict-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const entriesPath = path.join(root, 'entries.json');
+  const indexPath = path.join(root, 'index.json');
+  const dbPath = path.join(root, 'dictionary.sqlite');
+  const rawPath = path.join(root, 'JMdict_e');
+  const entries = { 1: { id: '1', words: ['猫'], readings: ['ねこ'], glosses: ['cat'] } };
+  await fs.writeFile(entriesPath, JSON.stringify(entries));
+  await fs.writeFile(indexPath, JSON.stringify({ 猫: ['1'] }));
+  await buildJmDictSqliteFromJson({ dbPath, entriesPath, indexPath });
+  const current = () => isJmDictSqliteCurrent(dbPath, entriesPath, indexPath, rawPath);
+  assert.equal(await current(), true);
+  await fs.writeFile(rawPath, '<JMdict/>');
+  assert.equal(await current(), false);
+  entries[1].everyday = true;
+  await fs.writeFile(entriesPath, JSON.stringify(entries));
+  await buildJmDictSqliteFromJson({ dbPath, entriesPath, indexPath });
+  assert.equal(await current(), true);
+});
+
 test('Tutor v2 evicts completed and idle controllers, resets Live audio totals on clear, guards reasoning model, rejects incomplete/refused structured responses, and gates benchmarks', async (t) => {
   // 1. Live audio buffer clear() resets byte totals so recording resumes after clearing.
   let nowMs = 1000;
@@ -374,6 +395,17 @@ test('Tutor v2 evicts completed and idle controllers, resets Live audio totals o
     assert.equal(benchAssess.body.assessment.taskScore, 0.9);
     assert.equal(benchAssess.body.assessment.correction.required, false, 'Benchmark sessions must suppress corrections');
 
+    // The browser records assistant audio by response ID, while captions use item IDs.
+    sqliteDb.execSql(dbPath, `
+      INSERT INTO user_tutor_turns_v2
+        (user_id, session_id, turn_id, role, response_id, transcript, started_at, updated_at)
+      SELECT user_id, session_id, 'item1', 'assistant', 'response1', 'こんにちは', 1, 1
+      FROM user_tutor_sessions_v2;
+    `);
+    const uploaded = await invoke(gpt41Service,
+      `/api/tutor/v2/turns/response1/audio?sessionId=${benchId}&speaker=assistant`, 'POST', 'audio');
+    assert.equal(uploaded.statusCode, 201);
+
     // Completing the session evicts its controller from memory.
     const ended = await invoke(gpt41Service, `/api/tutor/v2/sessions/${benchId}/end`, 'POST', '{}');
     assert.equal(ended.statusCode, 200);
@@ -382,6 +414,12 @@ test('Tutor v2 evicts completed and idle controllers, resets Live audio totals o
     // Reading a completed session does NOT re-cache it in controllers.
     const fetchedCompleted = await invoke(gpt41Service, `/api/tutor/v2/sessions/${benchId}`, 'GET');
     assert.equal(fetchedCompleted.statusCode, 200);
+    const history = await invoke(gpt41Service, '/api/tutor/v2/sessions');
+    for (const session of [fetchedCompleted.body.session, history.body.sessions[0]]) {
+      assert.equal(session.turns[0].transcript, 'こんにちは');
+      assert.deepEqual(session.turns[0].audioClipIds, [uploaded.body.clip.id]);
+      assert.equal(session.audioClips[0].id, uploaded.body.clip.id);
+    }
     assert.equal(gpt41Service.getActiveControllerCount(), 0);
 
     // Abandoned active session with no open socket is evicted by evictIdleControllers().
@@ -565,11 +603,11 @@ test('Live dev server builds SQLite JMdict out-of-process, serves lookups, and r
 
   const port = await getFreePort();
   const child = spawn(process.execPath, ['scripts/dev.js'], {
-    cwd: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'),
+    cwd: fixture,
     env: {
       ...process.env,
       PORT: String(port),
-      DIST_DIR: fixture.distDir,
+      VOCAB_DB_PATH: path.join(tempDir, 'vocab.sqlite'),
       JMDICT_ENTRIES_PATH: entriesPath,
       JMDICT_INDEX_PATH: indexPath,
       JMDICT_DB_PATH: jmdictDbPath,
@@ -591,6 +629,8 @@ test('Live dev server builds SQLite JMdict out-of-process, serves lookups, and r
   });
 
   await waitForServer(port, child);
+  await fs.access(path.join(fixture, 'dist', '.build-complete'));
+  await fs.access(path.join(tempDir, 'vocab.sqlite'));
 
   // Exact Japanese lookup via SQLite JMdict.
   const jpRes = await httpRequest({

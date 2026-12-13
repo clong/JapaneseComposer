@@ -38,7 +38,7 @@ export async function getSourceFingerprint(entriesPath, indexPath) {
   return `${entriesStat.size}:${Math.trunc(entriesStat.mtimeMs)}:${indexStat.size}:${Math.trunc(indexStat.mtimeMs)}`;
 }
 
-export async function isJmDictSqliteCurrent(dbPath, entriesPath, indexPath) {
+export async function isJmDictSqliteCurrent(dbPath, entriesPath, indexPath, rawPath) {
   let fingerprint;
   try {
     fingerprint = await getSourceFingerprint(entriesPath, indexPath);
@@ -56,7 +56,7 @@ export async function isJmDictSqliteCurrent(dbPath, entriesPath, indexPath) {
     const meta = new Map(rows.map((r) => [r.key, r.value]));
     return meta.get('schema_version') === JMDICT_SQLITE_SCHEMA_VERSION
       && meta.get('source_fingerprint') === fingerprint
-      && meta.get('has_everyday') === '1';
+      && (meta.get('has_everyday') === '1' || !rawPath || !fs.existsSync(rawPath));
   } catch {
     return false;
   } finally {

@@ -54,6 +54,7 @@ import {
   normalizeTutorTranscriptionLanguage,
   normalizeTutorVoice,
   normalizeTutorVocabularyLevel,
+  attachTutorSessionAudio,
   resolveTutorAssistantTurnId
 } from '../src/tutor-utils.js';
 
@@ -1340,6 +1341,8 @@ export function createTutorV2Service({
     };
     if (controller.status === 'active') {
       controllers.set(key, controller);
+    } else {
+      controller.liveAudioClips = await readSessionAudio(userId, sessionId);
     }
     return controller;
   }
@@ -2912,12 +2915,16 @@ export function createTutorV2Service({
       });
     });
     const result = sessions.sort((left, right) => right.updatedAt - left.updatedAt).slice(0, 25);
-    await Promise.all(result.filter((session) => isTutorLiveModel(session.model)).map(async (session) => {
-      session.audioClips = await readSessionAudio(userId, session.id);
-      session.turns = groupLogicalTutorTurns((await readSessionTurns(userId, session.id)).map((turn) => ({ ...turn,
-        audioClipIds: session.audioClips.filter((clip) => clip.turnId === turn.id).map((clip) => clip.id) })),
-      session.activityState.diagnostic?.exchanges);
-      session.turnCount = session.turns.filter(t => t.role === 'user').length;
+    await Promise.all(result.filter(session => !session.legacy).map(async session => {
+      const [clips, turns] = await Promise.all([
+        readSessionAudio(userId, session.id),
+        readSessionTurns(userId, session.id)
+      ]);
+      session.audioClips = clips;
+      session.turns = groupLogicalTutorTurns(attachTutorSessionAudio(turns, clips), session.activityState.diagnostic?.exchanges);
+      if (isTutorLiveModel(session.model)) {
+        session.turnCount = session.turns.filter(t => t.role === 'user').length;
+      }
     }));
     return result;
   }
@@ -3589,7 +3596,10 @@ export function createTutorV2Service({
         writeJson(res, 200, {
           session: {
             ...serializeController(controller),
-            turns: groupLogicalTutorTurns(await readSessionTurns(actor.id, controller.id), controller.activityState.diagnostic?.exchanges),
+            turns: groupLogicalTutorTurns(
+              attachTutorSessionAudio(await readSessionTurns(actor.id, controller.id), controller.liveAudioClips || []),
+              controller.activityState.diagnostic?.exchanges
+            ),
             reassessment: audit ? auditStatus : null
           }
         }, { 'Cache-Control': 'no-store' });

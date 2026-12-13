@@ -388,6 +388,34 @@ export function normalizeTutorSessions(sessions = []) {
     });
 }
 
+export function attachTutorSessionAudio(turns, clips) {
+  const byId = new Map();
+  const linked = turns.map(turn => ({ ...turn, audioClipIds: [] }));
+  for (const turn of linked) {
+    byId.set(turn.id, turn);
+    if (turn.itemId) byId.set(turn.itemId, turn);
+    // Realtime records one assistant clip per response, which can contain several items.
+    if (turn.responseId && !byId.has(turn.responseId)) byId.set(turn.responseId, turn);
+  }
+  for (const clip of clips) {
+    byId.get(clip.turnId)?.audioClipIds.push(clip.id);
+  }
+  return linked;
+}
+
+// Keep uploaded clips with their session until the next history refresh, even if it fails.
+export function cacheUploadedTutorSession(session, history, clips) {
+  const completed = {
+    ...session,
+    audioClips: normalizeTutorAudioClips(clips.filter(clip => clip.sessionId === session.id))
+  };
+  return {
+    v2Sessions: [completed, ...history.filter(entry => entry.id !== session.id)]
+      .slice(0, TUTOR_STORAGE_LIMITS.maxSessions),
+    audioClips: clips.filter(clip => clip.sessionId !== session.id)
+  };
+}
+
 export function pruneTutorStorage(sessions = [], audioClips = [], limits = {}) {
   const maxSessions = Number.isFinite(limits.maxSessions)
     ? Math.max(1, Math.trunc(limits.maxSessions))

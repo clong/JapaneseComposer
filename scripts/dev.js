@@ -4278,7 +4278,7 @@ async function jsonEntriesNeedEverydayRefresh(entriesPath) {
 
 async function loadLocalDictionary() {
   try {
-    const dbCurrent = await isJmDictSqliteCurrent(localDictionaryDbPath, localEntriesPath, localIndexPath);
+    const dbCurrent = await isJmDictSqliteCurrent(localDictionaryDbPath, localEntriesPath, localIndexPath, localRawDictionaryPath);
     if (!dbCurrent) {
       const hasJsonSources = (await pathExists(localEntriesPath)) && (await pathExists(localIndexPath));
       if (!hasJsonSources) {

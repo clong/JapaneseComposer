@@ -9,6 +9,8 @@ import { createTextSizeControls } from './text-size.js';
 let readingPageController = null;
 let textSizeControls = null;
 import {
+  attachTutorSessionAudio,
+  cacheUploadedTutorSession,
   isLikelyTutorPlaybackEcho,
   normalizeTutorAudioClips,
   normalizeTutorLessonPlan,
@@ -3399,56 +3401,15 @@ function scheduleWorkspaceSync({ immediate = false, full = false, deleteId = '',
 }
 
 function flushWorkspaceSyncKeepalive() {
-  if (authState.signingOut) {
-    return;
-  }
-  if (localStorageSaveTimer) {
+  if (authState.signingOut) return;
+  if (authState.authenticated) {
+    void flushWorkspaceSync({ keepalive: true });
+  } else if (localStorageSaveTimer) {
     flushDocumentsToLocalStorage();
-  }
-  if (!authState.authenticated || !workspaceSyncPending.size || workspaceSyncInFlight) {
-    return;
-  }
-  if (workspaceSyncTimer) {
-    clearTimeout(workspaceSyncTimer);
-    workspaceSyncTimer = null;
-  }
-  for (const [key, write] of workspaceSyncPending.entries()) {
-    if (write.type === 'workspace') {
-      const serialized = JSON.stringify({ workspace: write.payload });
-      if (serialized.length <= 60000) {
-        workspaceSyncPending.delete(key);
-        void fetch(WORKSPACE_ENDPOINT, {
-          method: 'PUT',
-          credentials: 'include',
-          keepalive: true,
-          headers: { 'Content-Type': 'application/json' },
-          body: serialized
-        }).catch(() => {});
-      }
-    } else if (write.type === 'delete') {
-      workspaceSyncPending.delete(key);
-      void fetch(`${WORKSPACE_DOCUMENT_ENDPOINT}/${encodeURIComponent(write.payload)}`, {
-        method: 'DELETE',
-        credentials: 'include',
-        keepalive: true
-      }).catch(() => {});
-    } else if (write.type === 'document') {
-      const serialized = JSON.stringify(write.payload);
-      if (serialized.length <= 60000) {
-        workspaceSyncPending.delete(key);
-        void fetch(WORKSPACE_DOCUMENT_ENDPOINT, {
-          method: 'PUT',
-          credentials: 'include',
-          keepalive: true,
-          headers: { 'Content-Type': 'application/json' },
-          body: serialized
-        }).catch(() => {});
-      }
-    }
   }
 }
 
-function flushWorkspaceSync() {
+function flushWorkspaceSync({ keepalive = false } = {}) {
   if (localStorageSaveTimer) {
     flushDocumentsToLocalStorage();
   }
@@ -3456,11 +3417,11 @@ function flushWorkspaceSync() {
   workspaceSyncTimer = null;
   if (workspaceSyncInFlight) return workspaceSyncInFlight;
   if (!workspaceSyncPending.size) return true;
-  workspaceSyncInFlight = drainWorkspaceSync();
+  workspaceSyncInFlight = drainWorkspaceSync(keepalive);
   return workspaceSyncInFlight;
 }
 
-async function drainWorkspaceSync() {
+async function drainWorkspaceSync(keepalive) {
   authState.syncing = true;
   authState.syncError = '';
   renderAuthControls();
@@ -3469,12 +3430,12 @@ async function drainWorkspaceSync() {
       const [key, write] = workspaceSyncPending.entries().next().value;
       let result;
       if (write.type === 'workspace') {
-        result = await requestWorkspaceUpdate(write.payload);
+        result = await requestWorkspaceUpdate(write.payload, keepalive);
         clearWorkspaceDocumentDeletionMarkers(result?.workspace || null);
       } else if (write.type === 'delete') {
-        result = await requestWorkspaceDocumentDelete(write.payload);
+        result = await requestWorkspaceDocumentDelete(write.payload, keepalive);
       } else {
-        result = await requestWorkspaceDocumentUpdate(write.payload);
+        result = await requestWorkspaceDocumentUpdate(write.payload, keepalive);
       }
       // A newer edit may have replaced this payload while the request was in flight.
       if (workspaceSyncPending.get(key) === write) workspaceSyncPending.delete(key);
@@ -3521,12 +3482,23 @@ async function requestWorkspace() {
   return data.workspace;
 }
 
-async function requestWorkspaceUpdate(workspace) {
-  const response = await fetch(WORKSPACE_ENDPOINT, {
+function requestWorkspaceUpdate(workspace, keepalive) {
+  return putWorkspaceJson(WORKSPACE_ENDPOINT, { workspace }, keepalive);
+}
+
+function requestWorkspaceDocumentUpdate(payload, keepalive) {
+  return putWorkspaceJson(WORKSPACE_DOCUMENT_ENDPOINT, payload, keepalive);
+}
+
+async function putWorkspaceJson(endpoint, payload, keepalive) {
+  const body = JSON.stringify(payload);
+  // Leave room under the browser's 64 KiB keepalive quota. Larger writes still drain normally.
+  const response = await fetch(endpoint, {
     method: 'PUT',
     credentials: 'include',
+    keepalive: keepalive && new TextEncoder().encode(body).byteLength <= 60000,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ workspace })
+    body
   });
   const data = await safeParseJson(response);
   if (!response.ok) {
@@ -3535,27 +3507,14 @@ async function requestWorkspaceUpdate(workspace) {
   return data;
 }
 
-async function requestWorkspaceDocumentUpdate(payload) {
-  const response = await fetch(WORKSPACE_DOCUMENT_ENDPOINT, {
-    method: 'PUT',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload || {})
-  });
-  const data = await safeParseJson(response);
-  if (!response.ok) {
-    throw new Error(data?.error || i18n[state.language].authSyncError);
-  }
-  return data;
-}
-
-async function requestWorkspaceDocumentDelete(documentId) {
+async function requestWorkspaceDocumentDelete(documentId, keepalive) {
   const normalized = typeof documentId === 'string' ? documentId.trim() : '';
   if (!normalized) {
     return null;
   }
   const response = await fetch(`${WORKSPACE_DOCUMENT_ENDPOINT}/${encodeURIComponent(normalized)}`, {
     method: 'DELETE',
+    keepalive,
     credentials: 'include'
   });
   const data = await safeParseJson(response);
@@ -6806,6 +6765,13 @@ function normalizeTutorV2SessionList(payload = {}) {
     if (!record || typeof record !== 'object') return [];
     const id = String(record.id || '').trim();
     if (!id) return [];
+    // Realtime captions can reach the browser while the server's sideband is disconnected.
+    const previous = !isTutorLiveModel(record.model)
+      ? tutorState.v2Sessions.find(session => session.id === id)
+      : null;
+    const turns = normalizeTutorSessions([{ id, turns: record.turns || [] }])[0]?.turns || [];
+    const retainCaptions = previous?.turns?.length > turns.length;
+    const audioClips = normalizeTutorAudioClips(record.audioClips || []);
     return [{
       id,
       status: String(record.status || 'completed'),
@@ -6814,10 +6780,10 @@ function normalizeTutorV2SessionList(payload = {}) {
       mission: normalizeTutorV2Mission(record.mission || {}),
       outcome: record.outcome && typeof record.outcome === 'object' ? record.outcome : null,
       model: String(record.model || ''),
-      audioClips: normalizeTutorAudioClips(record.audioClips || []),
-      turns: normalizeTutorSessions([{ id, turns: record.turns || [] }])[0]?.turns || [],
+      audioClips,
+      turns: retainCaptions ? attachTutorSessionAudio(previous.turns, audioClips) : turns,
       voice: String(record.voice || ''),
-      turnCount: Math.max(0, Number(record.turnCount) || 0),
+      turnCount: retainCaptions ? previous.turns.length : Math.max(0, Number(record.turnCount) || 0),
       startedAt: Number(record.startedAt) || 0,
       endedAt: Number(record.endedAt) || null,
       updatedAt: Number(record.updatedAt) || Number(record.endedAt) || Number(record.startedAt) || 0
@@ -6835,7 +6801,9 @@ function getTutorSessionHistory() {
       ...record,
       topic: record.mission?.title || record.mission?.topic || legacy?.topic || '',
       lessonPlan: legacy?.lessonPlan || null,
-      turns: record.turns?.length ? record.turns : (Array.isArray(legacy?.turns) ? legacy.turns : []),
+      turns: legacy?.turns?.length && !isTutorLiveModel(record.model)
+        ? legacy.turns
+        : (record.turns?.length ? record.turns : legacy?.turns || []),
       summary: legacy?.summary || null,
       turnCount: record.turnCount || legacy?.turns?.length || 0
     };
@@ -9536,6 +9504,11 @@ function startTutorClipRecorder({ speaker, turnId, stream }) {
           clipPayload = result?.clip
             ? { ...result.clip, createdAt: startedAt }
             : null;
+          // Uploads can finish after the recorder wait expires and a new session starts.
+          if (clipPayload && tutorState.currentSession?.id !== sessionId) {
+            void refreshTutorSessionHistory();
+            return;
+          }
         } catch (error) {
           // Fall back to IndexedDB so a temporary upload failure does not lose the recording.
         }
@@ -10709,15 +10682,14 @@ async function stopTutorSession() {
         ...tutorState.sessions.filter((entry) => entry.id !== finalSession.id)
       ];
     } else {
-      tutorState.v2Sessions = [
-        {
-          ...finalSession,
-          mission: tutorState.mission,
-          outcome: tutorState.outcome,
-          turnCount: Array.isArray(finalSession.turns) ? finalSession.turns.length : 0
-        },
-        ...tutorState.v2Sessions.filter((entry) => entry.id !== finalSession.id)
-      ];
+      const cached = cacheUploadedTutorSession({
+        ...finalSession,
+        mission: tutorState.mission,
+        outcome: tutorState.outcome,
+        turnCount: finalSession.turns.length
+      }, tutorState.v2Sessions, tutorState.audioClips);
+      tutorState.v2Sessions = cached.v2Sessions;
+      tutorState.audioClips = cached.audioClips;
     }
   }
   tutorState.currentSession = null;
