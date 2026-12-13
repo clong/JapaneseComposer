@@ -2236,9 +2236,34 @@ function getLineTokens(line) {
   return applyReadingOverrides(segments);
 }
 
+const ACCOUNT_SCOPED_STORAGE_KEYS = new Set([
+  STORAGE_KEYS.entry,
+  STORAGE_KEYS.vocab,
+  STORAGE_KEYS.questions,
+  STORAGE_KEYS.documents,
+  STORAGE_KEYS.activeDocument,
+  STORAGE_KEYS.deletedDocuments,
+  STORAGE_KEYS.tutorSessions,
+  STORAGE_KEYS.tutorProfile
+]);
+
+function getActiveStorageScope() {
+  return authState.authenticated && authState.user?.id
+    ? String(authState.user.id).trim()
+    : 'guest';
+}
+
+function getScopedStorageKey(key) {
+  if (!ACCOUNT_SCOPED_STORAGE_KEYS.has(key)) {
+    return key;
+  }
+  const scope = getActiveStorageScope();
+  return scope === 'guest' ? key : `${key}:${scope}`;
+}
+
 function safeStorageGet(key) {
   try {
-    return localStorage.getItem(key);
+    return localStorage.getItem(getScopedStorageKey(key));
   } catch (error) {
     return null;
   }
@@ -2246,7 +2271,21 @@ function safeStorageGet(key) {
 
 function safeStorageSet(key, value) {
   try {
-    localStorage.setItem(key, value);
+    localStorage.setItem(getScopedStorageKey(key), value);
+  } catch (error) {
+    // Ignore storage errors.
+  }
+}
+
+function clearAccountScopedStorageForActiveUser() {
+  const scope = getActiveStorageScope();
+  if (scope === 'guest') {
+    return;
+  }
+  try {
+    ACCOUNT_SCOPED_STORAGE_KEYS.forEach((baseKey) => {
+      localStorage.removeItem(`${baseKey}:${scope}`);
+    });
   } catch (error) {
     // Ignore storage errors.
   }
@@ -3411,7 +3450,9 @@ async function requestWorkspaceDocumentDelete(documentId) {
 async function requestAuthLogout() {
   const response = await fetch(AUTH_LOGOUT_ENDPOINT, {
     method: 'POST',
-    credentials: 'include'
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
   });
   const data = await safeParseJson(response);
   if (!response.ok) {
@@ -3462,13 +3503,26 @@ async function hydrateAuthAndWorkspace() {
     return true;
   }
 
-  ensureLocalStateLoaded();
+  const hasScopedLocalWorkspace = Boolean(safeStorageGet(STORAGE_KEYS.documents));
+  if (hasScopedLocalWorkspace) {
+    ensureLocalStateLoaded();
+  }
 
   try {
     const remoteWorkspace = await requestWorkspace();
-    const merged = getMergedWorkspaceStateFromRemote(remoteWorkspace || {});
-    if (merged.mergedSnapshot && merged.mergedSnapshot !== merged.localSnapshot) {
-      applyWorkspaceState(merged.mergedWorkspace);
+    const remoteDocuments = normalizeDocumentEntries(remoteWorkspace?.documents);
+    if (!hasScopedLocalWorkspace && remoteDocuments.length) {
+      applyWorkspaceState(remoteWorkspace);
+      localStateLoaded = true;
+    } else {
+      ensureLocalStateLoaded();
+      const merged = getMergedWorkspaceStateFromRemote(remoteWorkspace || {});
+      if (merged.mergedSnapshot && merged.mergedSnapshot !== merged.localSnapshot) {
+        applyWorkspaceState(merged.mergedWorkspace);
+      }
+      if (!merged.remoteDocuments.length || (merged.mergedSnapshot && merged.mergedSnapshot !== merged.remoteSnapshot)) {
+        scheduleWorkspaceSync({ immediate: true, full: true });
+      }
     }
 
     const remoteUpdatedAt = Number.isFinite(remoteWorkspace?.updatedAt)
@@ -3478,11 +3532,8 @@ async function hydrateAuthAndWorkspace() {
     authState.syncError = '';
     renderAuthControls();
     runWorkspaceRefreshLoop();
-
-    if (!merged.remoteDocuments.length || (merged.mergedSnapshot && merged.mergedSnapshot !== merged.remoteSnapshot)) {
-      scheduleWorkspaceSync({ immediate: true, full: true });
-    }
   } catch (error) {
+    ensureLocalStateLoaded();
     authState.syncError = error?.message || i18n[state.language].authSyncError;
     renderAuthControls();
   }
@@ -11090,6 +11141,10 @@ function bindEvents() {
     authLogout.disabled = true;
     try {
       await requestAuthLogout();
+      clearWorkspaceSyncQueue();
+      stopWorkspaceRefreshLoop();
+      clearAccountScopedStorageForActiveUser();
+      await clearTutorAudioDb().catch(() => {});
       if (authState.required) {
         window.location.assign('/');
         return;
@@ -11099,8 +11154,22 @@ function bindEvents() {
       authState.syncing = false;
       authState.syncError = '';
       authState.lastSyncedAt = null;
-      clearWorkspaceSyncQueue();
-      stopWorkspaceRefreshLoop();
+      workspaceDeletedDocumentIds = new Set();
+      tutorState.sessions = [];
+      tutorState.audioClips = [];
+      tutorState.transcriptTranslations.clear();
+      tutorState.profile = normalizeTutorProfile({ vocabularyLevel: tutorState.vocabularyLevel });
+      tutorState.currentSession = null;
+      tutorState.mission = null;
+      tutorState.progress = null;
+      tutorState.dueReviews = [];
+      tutorState.blueprint = null;
+      tutorState.activityState = null;
+      tutorState.latestAssessment = null;
+      tutorState.outcome = null;
+      localStateLoaded = false;
+      ensureLocalStateLoaded();
+      renderTutor();
     } catch (error) {
       authState.syncError = error?.message || i18n[state.language].authSyncError;
     } finally {

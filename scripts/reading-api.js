@@ -21,13 +21,30 @@ const send = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-export function createReadingApi({ dbPath, runSqlite, getUser, isDbReady, source = createReadingSource(), ai = createReadingAi(), aloud }) {
-  const store = createReadingStore({ dbPath, runSqlite });
-  const aloudApi = createReadAloudApi({ dbPath, runSqlite, isDbReady, source, aloud });
+function isSameOriginReadingRequest(req) {
+  const headers = req?.headers;
+  if (!headers) return true;
+  if (headers['sec-fetch-site'] === 'cross-site') return false;
+  const host = headers.host;
+  if (headers.origin) {
+    try { return new URL(headers.origin).host === host; } catch { return false; }
+  }
+  if (headers.referer && host) {
+    try { return new URL(headers.referer).host === host; } catch { return false; }
+  }
+  return true;
+}
+
+export function createReadingApi({ dbPath, runSqlite, sqliteDb = null, getUser, isDbReady, source = createReadingSource(), ai = createReadingAi(), aloud }) {
+  const store = createReadingStore({ dbPath, runSqlite, sqliteDb });
+  const aloudApi = createReadAloudApi({ dbPath, runSqlite, sqliteDb, isDbReady, source, aloud });
   const importText = createReadingImporter({ ai });
   return async (req, res, url) => {
     if (!url.pathname.startsWith('/api/reading/')) return false;
     try {
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) && !isSameOriginReadingRequest(req)) {
+        throw new ReadingError('Use Reading from the app.', 403);
+      }
       const route = url.pathname.slice('/api/reading/'.length);
       if (await aloudApi(req, res, route, readBody, send)) return true;
       if (route === 'articles' && req.method === 'GET') send(res, 200, await source.list({ refresh: url.searchParams.get('refresh') === '1' }));

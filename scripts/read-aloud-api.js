@@ -20,26 +20,52 @@ export function audioRange(header, length) {
   if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || start >= length) throw new ReadingError('Audio range is unavailable.', 416);
   return { start, end, partial: true };
 }
+function extractClientIp(req) {
+  const flyIp = req?.headers?.['fly-client-ip'];
+  if (typeof flyIp === 'string' && flyIp.trim()) return flyIp.trim();
+  const forwarded = req?.headers?.['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) return forwarded.split(',')[0].trim();
+  const realIp = req?.headers?.['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim()) return realIp.trim();
+  return req?.socket?.remoteAddress || 'local';
+}
+
+function isSameOriginReadAloudRequest(req) {
+  const headers = req?.headers;
+  if (!headers) return true;
+  if (headers['sec-fetch-site'] === 'cross-site') return false;
+  if (headers.origin) {
+    try { return new URL(headers.origin).host === headers.host; } catch { return false; }
+  }
+  if (headers.referer && headers.host) {
+    try { return new URL(headers.referer).host === headers.host; } catch { return false; }
+  }
+  return true;
+}
+
 export function createReadAloudApi(options) {
   const service = options.aloud || createReadAloudService(options);
   const callers = new Map();
   return async (req, res, route, readJson, send) => {
     const audioMatch = /^articles\/(nhkeasier-\d{1,12})\/audio$/.exec(route);
     if (!audioMatch && !route.startsWith('read-aloud/')) return false;
-    if (req.headers?.origin) {
-      let same = false; try { same = new URL(req.headers.origin).host === req.headers.host; } catch {}
-      if (!same) throw new ReadingError('Use Read aloud from the app.', 403);
+    if (!isSameOriginReadAloudRequest(req)) {
+      throw new ReadingError('Use Read aloud from the app.', 403);
     }
     const controller = new AbortController();
     const cancel = () => { if (!res.writableEnded) controller.abort(); };
     req.on?.('aborted', cancel); res.on?.('close', cancel);
-    const ip = req.socket?.remoteAddress || 'local';
+    const isMediaRead = Boolean(audioMatch && ['GET', 'HEAD'].includes(req.method));
+    const ip = extractClientIp(req);
+    const bucketKey = isMediaRead ? `media:${ip}` : `ai:${ip}`;
+    const maxConcurrent = isMediaRead ? 8 : 3;
+    const maxPerMinute = isMediaRead ? 180 : 30;
     const now = Date.now();
     if (callers.size > 1000) for (const [id, value] of callers) if (!value.active && now - value.since > 60000) callers.delete(id);
-    const caller = callers.get(ip) || { active: 0, count: 0, since: now };
+    const caller = callers.get(bucketKey) || { active: 0, count: 0, since: now };
     if (now - caller.since > 60000) { caller.count = 0; caller.since = now; }
-    if (caller.active >= 3 || caller.count >= 30) throw new ReadingError('Too many audio requests. Please retry shortly.', 429);
-    caller.active++; caller.count++; callers.set(ip, caller);
+    if (caller.active >= maxConcurrent || caller.count >= maxPerMinute) throw new ReadingError('Too many audio requests. Please retry shortly.', 429);
+    caller.active++; caller.count++; callers.set(bucketKey, caller);
     try {
       if (audioMatch && ['GET', 'HEAD'].includes(req.method)) {
         const { bytes, version } = await service.audio(audioMatch[1], controller.signal);

@@ -7,6 +7,16 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { createReadingApi } from './reading-api.js';
 import { READING_TABLE_SQL } from './reading-store.js';
+import * as sqliteDb from './sqlite-db.js';
+import {
+  closeAllDatabases,
+  execSql,
+  execute,
+  queryAll,
+  queryGet,
+  runSqlite,
+  transaction
+} from './sqlite-db.js';
 import { englishLookupQuery } from '../src/dictionary-query.js';
 import { createEnglishDictionarySearch } from './english-dictionary.js';
 import {
@@ -89,7 +99,9 @@ const ALLOWED_GOOGLE_EMAILS = new Set(
 );
 const SESSION_COOKIE_NAME = process.env.SESSION_COOKIE_NAME || 'jc_session';
 const OAUTH_STATE_COOKIE_NAME = 'jc_oauth_state';
+const OAUTH_PKCE_COOKIE_NAME = 'jc_oauth_pkce';
 const SESSION_MAX_AGE_MS = Math.max(60 * 60 * 1000, Number(process.env.SESSION_MAX_AGE_MS) || (1000 * 60 * 60 * 24 * 30));
+const MAX_WORKSPACE_DOCUMENTS = 300;
 const WORKFLOW_ROLES = new Set(['student', 'teacher']);
 const WORKFLOW_STATUSES = new Set(['draft', 'submitted', 'reviewed', 'revision_requested', 'final']);
 const WORKFLOW_TRANSITION_ACTIONS = new Set(['submit', 'return_review', 'mark_final']);
@@ -99,6 +111,21 @@ const TEACHER_WORKFLOW_ACTIONS = new Set(['return_review']);
 const MAX_IMAGES_PER_DOCUMENT = 8;
 const MAX_DOCUMENT_IMAGE_SOURCE_LENGTH = 500000;
 const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024;
+const MAX_AI_TEXT_LENGTH = 24000;
+const MAX_ASK_QUESTION_LENGTH = 2000;
+const MAX_TRANSLATE_TEXT_LENGTH = 5000;
+const OPENAI_REQUEST_TIMEOUT_MS = 45000;
+const OAUTH_REQUEST_TIMEOUT_MS = 15000;
+const SIMPLE_CSRF_CONTENT_TYPES = new Set([
+  'text/plain',
+  'application/x-www-form-urlencoded',
+  'multipart/form-data'
+]);
+const APP_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'strict-origin-when-cross-origin'
+};
 const ALLOWED_WORKSPACE_IMAGE_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
@@ -143,7 +170,7 @@ const MAX_TUTOR_SYNC_BYTES = MAX_JSON_BODY_BYTES
 const AUTH_AUDIT_THROTTLE_MS = Math.max(1000, Number(process.env.AUTH_AUDIT_THROTTLE_MS || '5000'));
 const NOISY_AUTH_PATHS = new Set(['/api/auth/session', '/api/workspace']);
 const authAuditEventLogState = new Map();
-const sqliteQueues = new Map();
+const rateLimitBuckets = new Map();
 const lookupResponseCache = new Map();
 const translationResponseCache = new Map();
 let activeJishoLookupCount = 0;
@@ -254,6 +281,10 @@ function getRequestPath(req) {
 }
 
 function getClientIp(req) {
+  const flyIp = req.headers['fly-client-ip'];
+  if (typeof flyIp === 'string' && flyIp.trim()) {
+    return flyIp.trim();
+  }
   const forwarded = req.headers['x-forwarded-for'];
   if (typeof forwarded === 'string' && forwarded.trim()) {
     return forwarded.split(',')[0].trim();
@@ -263,6 +294,87 @@ function getClientIp(req) {
     return realIp.trim();
   }
   return req.socket?.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(bucketName, identity, limit, windowMs = 60000) {
+  const now = Date.now();
+  if (rateLimitBuckets.size > 2000) {
+    for (const [key, entry] of rateLimitBuckets.entries()) {
+      if (now >= entry.resetAt) {
+        rateLimitBuckets.delete(key);
+      }
+    }
+  }
+  const key = `${bucketName}:${identity || 'unknown'}`;
+  let entry = rateLimitBuckets.get(key);
+  if (!entry || now >= entry.resetAt) {
+    entry = { count: 0, resetAt: now + windowMs };
+  }
+  if (entry.count >= limit) {
+    rateLimitBuckets.set(key, entry);
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((entry.resetAt - now) / 1000))
+    };
+  }
+  entry.count += 1;
+  rateLimitBuckets.set(key, entry);
+  return { allowed: true, retryAfterSeconds: 0 };
+}
+
+function enforceRateLimit(req, res, bucketName, identity, limit, windowMs = 60000) {
+  const result = checkRateLimit(bucketName, identity || getClientIp(req), limit, windowMs);
+  if (!result.allowed) {
+    writeJson(res, 429, { error: 'Too many requests. Please retry shortly.' }, {
+      'Retry-After': String(result.retryAfterSeconds)
+    });
+    return false;
+  }
+  return true;
+}
+
+function isSameOriginApiRequest(req) {
+  const headers = req?.headers;
+  if (!headers) {
+    return true;
+  }
+  if (headers['sec-fetch-site'] === 'cross-site') {
+    return false;
+  }
+  const host = headers.host;
+  if (headers.origin) {
+    try {
+      return new URL(headers.origin).host === host;
+    } catch {
+      return false;
+    }
+  }
+  if (headers.referer && host) {
+    try {
+      return new URL(headers.referer).host === host;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isNonJsonMediaEndpoint(pathname) {
+  return pathname.endsWith('/connect')
+    || pathname.endsWith('/audio')
+    || pathname === '/api/reading/read-aloud/review';
+}
+
+function hasBlockedCsrfContentType(req, pathname) {
+  if (isNonJsonMediaEndpoint(pathname)) {
+    return false;
+  }
+  const raw = req?.headers?.['content-type'];
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return false;
+  }
+  const baseType = raw.split(';')[0].trim().toLowerCase();
+  return SIMPLE_CSRF_CONTENT_TYPES.has(baseType);
 }
 
 function parseBasicAuth(header) {
@@ -496,6 +608,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
 
 function writeJson(res, statusCode, payload, headers = {}) {
   res.writeHead(statusCode, {
+    ...APP_SECURITY_HEADERS,
     'Content-Type': 'application/json; charset=utf-8',
     ...headers
   });
@@ -515,7 +628,7 @@ const mimeTypes = {
   '.ico': 'image/x-icon'
 };
 const readingApi = createReadingApi({
-  dbPath: workspaceDbPath, runSqlite,
+  dbPath: workspaceDbPath, runSqlite, sqliteDb,
   getUser: (req, res) => requireAuthenticatedUser(workspaceDbPath, req, res),
   isDbReady: () => workspaceDbReady
 });
@@ -547,6 +660,17 @@ async function handleHttpRequest(req, res) {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Bad request');
     return;
+  }
+  const isMutatingMethod = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method || '');
+  if (isMutatingMethod && requestUrl.pathname.startsWith('/api/')) {
+    if (!isSameOriginApiRequest(req)) {
+      writeJson(res, 403, { error: 'Cross-site request blocked' });
+      return;
+    }
+    if (hasBlockedCsrfContentType(req, requestUrl.pathname)) {
+      writeJson(res, 415, { error: 'Unsupported Content-Type' });
+      return;
+    }
   }
   const isPublicAuthRoute = requestUrl.pathname === '/api/auth/session'
     || requestUrl.pathname === '/api/auth/google/start'
@@ -619,17 +743,29 @@ async function handleHttpRequest(req, res) {
       return;
     }
     const state = createOauthStateToken();
-    const location = buildGoogleOauthUrl(state);
+    const pkceVerifier = createPkceVerifier();
+    const pkceChallenge = createPkceChallenge(pkceVerifier);
+    const location = buildGoogleOauthUrl(state, pkceChallenge);
     const secure = shouldUseSecureCookies(req);
     res.writeHead(302, {
+      ...APP_SECURITY_HEADERS,
       Location: location,
-      'Set-Cookie': serializeCookie(OAUTH_STATE_COOKIE_NAME, state, {
-        httpOnly: true,
-        secure,
-        sameSite: 'Lax',
-        path: '/',
-        maxAge: 60 * 10
-      })
+      'Set-Cookie': [
+        serializeCookie(OAUTH_STATE_COOKIE_NAME, state, {
+          httpOnly: true,
+          secure,
+          sameSite: 'Lax',
+          path: '/',
+          maxAge: 60 * 10
+        }),
+        serializeCookie(OAUTH_PKCE_COOKIE_NAME, pkceVerifier, {
+          httpOnly: true,
+          secure,
+          sameSite: 'Lax',
+          path: '/',
+          maxAge: 60 * 10
+        })
+      ]
     });
     res.end();
     return;
@@ -654,24 +790,36 @@ async function handleHttpRequest(req, res) {
     const state = requestUrl.searchParams.get('state');
     const cookies = parseCookies(req);
     const expectedState = cookies[OAUTH_STATE_COOKIE_NAME] || '';
-    if (!code || !state || !expectedState || !safeConstantTimeEqual(state, expectedState)) {
-      const secure = shouldUseSecureCookies(req);
+    const codeVerifier = cookies[OAUTH_PKCE_COOKIE_NAME] || '';
+    const secure = shouldUseSecureCookies(req);
+    const clearOauthCookies = [
+      serializeCookie(OAUTH_STATE_COOKIE_NAME, '', {
+        httpOnly: true,
+        secure,
+        sameSite: 'Lax',
+        path: '/',
+        maxAge: 0
+      }),
+      serializeCookie(OAUTH_PKCE_COOKIE_NAME, '', {
+        httpOnly: true,
+        secure,
+        sameSite: 'Lax',
+        path: '/',
+        maxAge: 0
+      })
+    ];
+    if (!code || !state || !expectedState || !codeVerifier || !safeConstantTimeEqual(state, expectedState)) {
       res.writeHead(302, {
+        ...APP_SECURITY_HEADERS,
         Location: buildAppUrlWithQuery(req, { auth: 'state_mismatch' }),
-        'Set-Cookie': serializeCookie(OAUTH_STATE_COOKIE_NAME, '', {
-          httpOnly: true,
-          secure,
-          sameSite: 'Lax',
-          path: '/',
-          maxAge: 0
-        })
+        'Set-Cookie': clearOauthCookies
       });
       res.end();
       return;
     }
 
     try {
-      const tokenData = await exchangeGoogleOauthCode(code);
+      const tokenData = await exchangeGoogleOauthCode(code, codeVerifier);
       const profile = await fetchGoogleUserProfile(tokenData.access_token);
       const user = normalizeGoogleUserProfile(profile);
       if (!user) {
@@ -684,7 +832,6 @@ async function handleHttpRequest(req, res) {
       const sessionToken = createSessionToken();
       const sessionExpiry = Date.now() + SESSION_MAX_AGE_MS;
       await createUserSession(workspaceDbPath, user.id, sessionToken, sessionExpiry);
-      const secure = shouldUseSecureCookies(req);
       const cookiesToSet = [
         serializeCookie(SESSION_COOKIE_NAME, sessionToken, {
           httpOnly: true,
@@ -693,15 +840,10 @@ async function handleHttpRequest(req, res) {
           path: '/',
           maxAge: Math.floor(SESSION_MAX_AGE_MS / 1000)
         }),
-        serializeCookie(OAUTH_STATE_COOKIE_NAME, '', {
-          httpOnly: true,
-          secure,
-          sameSite: 'Lax',
-          path: '/',
-          maxAge: 0
-        })
+        ...clearOauthCookies
       ];
       res.writeHead(302, {
+        ...APP_SECURITY_HEADERS,
         Location: buildAppUrlWithQuery(req, { auth: 'success' }),
         'Set-Cookie': cookiesToSet
       });
@@ -713,16 +855,10 @@ async function handleHttpRequest(req, res) {
         reason: oauthFailure.reason,
         message: oauthFailure.message
       });
-      const secure = shouldUseSecureCookies(req);
       res.writeHead(302, {
+        ...APP_SECURITY_HEADERS,
         Location: buildAppUrlWithQuery(req, { auth: 'failed', reason: oauthFailure.reason }),
-        'Set-Cookie': serializeCookie(OAUTH_STATE_COOKIE_NAME, '', {
-          httpOnly: true,
-          secure,
-          sameSite: 'Lax',
-          path: '/',
-          maxAge: 0
-        })
+        'Set-Cookie': clearOauthCookies
       });
       res.end();
       return;
@@ -740,10 +876,12 @@ async function handleHttpRequest(req, res) {
       try {
         await deleteUserSession(workspaceDbPath, currentToken);
       } catch (error) {
-        // Ignore logout cleanup failures.
+        writeJson(res, 502, { error: 'Logout failed' });
+        return;
       }
     }
     res.writeHead(200, {
+      ...APP_SECURITY_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
       'Set-Cookie': serializeCookie(SESSION_COOKIE_NAME, '', {
         httpOnly: true,
@@ -1013,18 +1151,28 @@ async function handleHttpRequest(req, res) {
   }
   if (requestUrl.pathname === '/api/vocab') {
     if (!vocabDbReady) {
-      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Vocab database unavailable' }));
+      writeJson(res, 500, { error: 'Vocab database unavailable' });
       return;
     }
+    let sessionUser = null;
+    if (workspaceDbReady) {
+      try {
+        sessionUser = await readSessionUserFromRequest(workspaceDbPath, req);
+      } catch (error) {
+        sessionUser = null;
+      }
+    }
+    if (REQUIRE_GOOGLE_AUTH && !sessionUser) {
+      writeJson(res, 401, { error: 'Authentication required' });
+      return;
+    }
+    const vocabUserId = sessionUser?.id || 'local';
     if (req.method === 'GET') {
       try {
-        const items = await readVocabState(vocabDbPath);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ items }));
+        const items = await readVocabState(vocabDbPath, vocabUserId);
+        writeJson(res, 200, { items }, { 'Cache-Control': 'no-store' });
       } catch (error) {
-        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Vocab lookup failed' }));
+        writeJson(res, 502, { error: 'Vocab lookup failed' });
       }
       return;
     }
@@ -1032,12 +1180,10 @@ async function handleHttpRequest(req, res) {
       const body = await readJsonBody(req);
       const items = normalizeVocabList(body?.items);
       try {
-        await writeVocabState(vocabDbPath, items);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: true, count: items.length }));
+        await writeVocabState(vocabDbPath, vocabUserId, items);
+        writeJson(res, 200, { ok: true, count: items.length });
       } catch (error) {
-        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Vocab update failed' }));
+        writeJson(res, 502, { error: 'Vocab update failed' });
       }
       return;
     }
@@ -1045,35 +1191,29 @@ async function handleHttpRequest(req, res) {
       const body = await readJsonBody(req);
       try {
         if (body?.all === true) {
-          const existing = await readVocabState(vocabDbPath);
-          await writeVocabState(vocabDbPath, []);
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, removed: existing.length, count: 0 }));
+          const existing = await readVocabState(vocabDbPath, vocabUserId);
+          await writeVocabState(vocabDbPath, vocabUserId, []);
+          writeJson(res, 200, { ok: true, removed: existing.length, count: 0 });
           return;
         }
         const targets = normalizeVocabDeleteTargets(body);
         if (!targets.length) {
-          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ error: 'Missing entry' }));
+          writeJson(res, 400, { error: 'Missing entry' });
           return;
         }
-        const { items, removed } = await deleteVocabEntries(vocabDbPath, targets);
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: true, removed, count: items.length }));
+        const { items, removed } = await deleteVocabEntries(vocabDbPath, vocabUserId, targets);
+        writeJson(res, 200, { ok: true, removed, count: items.length });
       } catch (error) {
-        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: 'Vocab delete failed' }));
+        writeJson(res, 502, { error: 'Vocab delete failed' });
       }
       return;
     }
-    res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ error: 'Method not allowed' }));
+    writeJson(res, 405, { error: 'Method not allowed' });
     return;
   }
   if (requestUrl.pathname === '/api/share-user') {
     if (!workspaceDbReady) {
-      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Workspace database unavailable' }));
+      writeJson(res, 500, { error: 'Workspace database unavailable' });
       return;
     }
     const sender = await requireAuthenticatedUser(workspaceDbPath, req, res);
@@ -1081,28 +1221,27 @@ async function handleHttpRequest(req, res) {
       return;
     }
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      writeJson(res, 405, { error: 'Method not allowed' });
+      return;
+    }
+    if (!enforceRateLimit(req, res, 'share-user', sender.id, 15, 60000)) {
       return;
     }
     const body = await readJsonBody(req);
     const request = normalizeUserShareRequest(body);
     if (!request) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Missing recipient or document' }));
+      writeJson(res, 400, { error: 'Missing recipient or document' });
       return;
     }
     if (normalizeEmail(sender.email) === request.recipientEmail) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'You cannot share to your own account' }));
+      writeJson(res, 400, { error: 'You cannot share to your own account' });
       return;
     }
     const recipient = await findUserByEmail(workspaceDbPath, request.recipientEmail);
     if (!recipient) {
-      res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
+      writeJson(res, 404, {
         error: 'Recipient not found. They need to sign in at least once first.'
-      }));
+      });
       return;
     }
     try {
@@ -1112,8 +1251,7 @@ async function handleHttpRequest(req, res) {
         sourceDocumentId: request.sourceDocumentId,
         document: request.document
       });
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
+      writeJson(res, 200, {
         ok: true,
         sharedDocumentId: result.sharedDocumentId,
         workflowId: result.workflowId,
@@ -1125,11 +1263,11 @@ async function handleHttpRequest(req, res) {
           email: recipient.email,
           name: recipient.name
         }
-      }));
+      });
       return;
     } catch (error) {
-      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Share failed' }));
+      const statusCode = Number.isFinite(error?.status) ? Math.trunc(error.status) : 502;
+      writeJson(res, statusCode, { error: error?.message || 'Share failed' });
       return;
     }
   }
@@ -1287,14 +1425,16 @@ async function handleHttpRequest(req, res) {
   }
   if (requestUrl.pathname === '/api/vocab-resolve') {
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      writeJson(res, 405, { error: 'Method not allowed' });
+      return;
+    }
+    if (!enforceRateLimit(req, res, 'vocab-resolve', getClientIp(req), 40, 60000)) {
       return;
     }
 
     const body = await readJsonBody(req);
-    const text = typeof body?.text === 'string' ? body.text.trim() : '';
-    const lookupTarget = typeof body?.lookupTarget === 'string' ? body.lookupTarget.trim() : '';
+    const text = typeof body?.text === 'string' ? body.text.trim().slice(0, 400) : '';
+    const lookupTarget = typeof body?.lookupTarget === 'string' ? body.lookupTarget.trim().slice(0, 200) : '';
 
     if (!text) {
       res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1346,6 +1486,9 @@ async function handleHttpRequest(req, res) {
       writeJson(res, 405, { error: 'Method not allowed' });
       return;
     }
+    if (!enforceRateLimit(req, res, 'translate', getClientIp(req), 40, 60000)) {
+      return;
+    }
 
     const apiKey = process.env.GOOGLE_TRANSLATE_API_KEY;
     if (!apiKey) {
@@ -1357,6 +1500,10 @@ async function handleHttpRequest(req, res) {
     const text = typeof body?.text === 'string' ? body.text.trim() : '';
     if (!text) {
       writeJson(res, 400, { error: 'Missing text' });
+      return;
+    }
+    if (text.length > MAX_TRANSLATE_TEXT_LENGTH) {
+      writeJson(res, 400, { error: 'Text is too long to translate' });
       return;
     }
 
@@ -1443,8 +1590,11 @@ async function handleHttpRequest(req, res) {
       vocabularyLevel
     });
 
+    if (!enforceRateLimit(req, res, 'tutor-realtime-token', user?.id || getClientIp(req), 10, 60000)) {
+      return;
+    }
     try {
-      const tokenResponse = await fetch('https://api.openai.com/v1/realtime/client_secrets', {
+      const tokenResponse = await fetchWithTimeout('https://api.openai.com/v1/realtime/client_secrets', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1477,7 +1627,7 @@ async function handleHttpRequest(req, res) {
             }
           }
         })
-      });
+      }, OPENAI_REQUEST_TIMEOUT_MS);
       const tokenData = await safeParseJson(tokenResponse);
       if (!tokenResponse.ok) {
         writeJson(res, tokenResponse.status, { error: tokenData?.error?.message || 'Realtime token failed' });
@@ -1655,30 +1805,34 @@ async function handleHttpRequest(req, res) {
   }
   if (requestUrl.pathname === '/api/proofread') {
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      writeJson(res, 405, { error: 'Method not allowed' });
+      return;
+    }
+    if (!enforceRateLimit(req, res, 'proofread', getClientIp(req), 20, 60000)) {
       return;
     }
 
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) {
-      res.writeHead(501, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Missing OPENAI_API_KEY' }));
+      writeJson(res, 501, { error: 'Missing OPENAI_API_KEY' });
       return;
     }
 
     const body = await readJsonBody(req);
     const text = typeof body?.text === 'string' ? body.text.trim() : '';
     if (!text) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Missing text' }));
+      writeJson(res, 400, { error: 'Missing text' });
+      return;
+    }
+    if (text.length > MAX_AI_TEXT_LENGTH) {
+      writeJson(res, 400, { error: 'Text is too long to proofread' });
       return;
     }
 
     const model = process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL;
 
     try {
-      const response = await fetch('https://api.openai.com/v1/responses', {
+      const response = await fetchWithTimeout('https://api.openai.com/v1/responses', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1686,10 +1840,12 @@ async function handleHttpRequest(req, res) {
         },
         body: JSON.stringify({
           model,
+          store: false,
+          max_output_tokens: 2400,
           instructions: PROOFREAD_SYSTEM_PROMPT,
           input: text
         })
-      });
+      }, OPENAI_REQUEST_TIMEOUT_MS);
 
       const data = await response.json();
       if (!response.ok) {
@@ -1716,15 +1872,16 @@ async function handleHttpRequest(req, res) {
   }
   if (requestUrl.pathname === '/api/ask') {
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      writeJson(res, 405, { error: 'Method not allowed' });
+      return;
+    }
+    if (!enforceRateLimit(req, res, 'ask', getClientIp(req), 25, 60000)) {
       return;
     }
 
     const apiKey = process.env.OPENAI_API_KEY;
     if (!apiKey) {
-      res.writeHead(501, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Missing OPENAI_API_KEY' }));
+      writeJson(res, 501, { error: 'Missing OPENAI_API_KEY' });
       return;
     }
 
@@ -1732,15 +1889,18 @@ async function handleHttpRequest(req, res) {
     const text = typeof body?.text === 'string' ? body.text.trim() : '';
     const question = typeof body?.question === 'string' ? body.question.trim() : '';
     if (!text || !question) {
-      res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Missing text or question' }));
+      writeJson(res, 400, { error: 'Missing text or question' });
+      return;
+    }
+    if (text.length > MAX_AI_TEXT_LENGTH || question.length > MAX_ASK_QUESTION_LENGTH) {
+      writeJson(res, 400, { error: 'Selection or question is too long' });
       return;
     }
 
     const model = process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL;
 
     try {
-      const response = await fetch('https://api.openai.com/v1/responses', {
+      const response = await fetchWithTimeout('https://api.openai.com/v1/responses', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1748,10 +1908,12 @@ async function handleHttpRequest(req, res) {
         },
         body: JSON.stringify({
           model,
+          store: false,
+          max_output_tokens: 1200,
           instructions: ASK_SYSTEM_PROMPT,
           input: `Selected text:\n${text}\n\nQuestion:\n${question}`
         })
-      });
+      }, OPENAI_REQUEST_TIMEOUT_MS);
 
       const data = await response.json();
       if (!response.ok) {
@@ -1779,8 +1941,10 @@ async function handleHttpRequest(req, res) {
 
   if (requestUrl.pathname === '/api/synthetic-document') {
     if (req.method !== 'POST') {
-      res.writeHead(405, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: 'Method not allowed' }));
+      writeJson(res, 405, { error: 'Method not allowed' });
+      return;
+    }
+    if (!enforceRateLimit(req, res, 'synthetic-document', getClientIp(req), 15, 60000)) {
       return;
     }
 
@@ -1847,7 +2011,7 @@ async function handleHttpRequest(req, res) {
       .join('\n');
 
     try {
-      const response = await fetch('https://api.openai.com/v1/responses', {
+      const response = await fetchWithTimeout('https://api.openai.com/v1/responses', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1855,6 +2019,7 @@ async function handleHttpRequest(req, res) {
         },
         body: JSON.stringify({
           model,
+          store: false,
           max_output_tokens: 850,
           instructions: SYNTHETIC_DOCUMENT_SYSTEM_PROMPT,
           input: [
@@ -1864,7 +2029,7 @@ async function handleHttpRequest(req, res) {
             vocabularyText
           ].join('\n\n')
         })
-      });
+      }, OPENAI_REQUEST_TIMEOUT_MS);
 
       const data = await response.json();
       if (!response.ok) {
@@ -1922,8 +2087,8 @@ async function handleHttpRequest(req, res) {
     const data = await fs.readFile(filePath);
     const ext = path.extname(filePath);
     res.writeHead(200, {
-      'Content-Type': mimeTypes[ext] || 'application/octet-stream',
-      'X-Content-Type-Options': 'nosniff'
+      ...APP_SECURITY_HEADERS,
+      'Content-Type': mimeTypes[ext] || 'application/octet-stream'
     });
     res.end(data);
   } catch (error) {
@@ -1970,6 +2135,7 @@ function shutdownServer(signal) {
       server.close(() => resolve());
     });
     await closeTutorV2Safely();
+    closeAllDatabases();
     clearTimeout(forceExitTimer);
     process.exit(0);
   })();
@@ -2118,35 +2284,44 @@ function buildAppUrlWithQuery(_req, params = {}) {
   return `${url.pathname}${url.search}`;
 }
 
-function buildGoogleOauthUrl(state) {
+function createPkceVerifier() {
+  return randomBytes(32).toString('base64url');
+}
+
+function createPkceChallenge(verifier) {
+  return createHash('sha256').update(String(verifier)).digest('base64url');
+}
+
+function buildGoogleOauthUrl(state, codeChallenge) {
   const params = new URLSearchParams({
     client_id: GOOGLE_OAUTH_CLIENT_ID,
     redirect_uri: GOOGLE_OAUTH_REDIRECT_URI,
     response_type: 'code',
     scope: 'openid email profile',
     state,
-    access_type: 'offline',
-    include_granted_scopes: 'true',
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
     prompt: 'select_account'
   });
   return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
 }
 
-async function exchangeGoogleOauthCode(code) {
+async function exchangeGoogleOauthCode(code, codeVerifier) {
   const body = new URLSearchParams({
     code,
     client_id: GOOGLE_OAUTH_CLIENT_ID,
     client_secret: GOOGLE_OAUTH_CLIENT_SECRET,
     redirect_uri: GOOGLE_OAUTH_REDIRECT_URI,
-    grant_type: 'authorization_code'
+    grant_type: 'authorization_code',
+    ...(codeVerifier ? { code_verifier: codeVerifier } : {})
   });
-  const response = await fetch('https://oauth2.googleapis.com/token', {
+  const response = await fetchWithTimeout('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded'
     },
     body: body.toString()
-  });
+  }, OAUTH_REQUEST_TIMEOUT_MS);
   const data = await safeParseJson(response);
   if (!response.ok) {
     throw new Error(data?.error_description || data?.error || 'OAuth token exchange failed');
@@ -2158,11 +2333,11 @@ async function exchangeGoogleOauthCode(code) {
 }
 
 async function fetchGoogleUserProfile(accessToken) {
-  const response = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+  const response = await fetchWithTimeout('https://openidconnect.googleapis.com/v1/userinfo', {
     headers: {
       Authorization: `Bearer ${accessToken}`
     }
-  });
+  }, OAUTH_REQUEST_TIMEOUT_MS);
   const data = await safeParseJson(response);
   if (!response.ok) {
     throw new Error(data?.error || 'OAuth user profile failed');
@@ -2262,20 +2437,19 @@ async function readSessionUserFromRequest(dbPath, req) {
   }
   const tokenHash = hashToken(token);
   const now = Date.now();
-  const sql = `
-    SELECT u.id, u.email, u.name, u.picture
-    FROM user_sessions s
-    INNER JOIN users u ON u.id = s.user_id
-    WHERE s.token_hash = ${sqlString(tokenHash)}
-      AND s.expires_at > ${now}
-    LIMIT 1;
-  `;
-  const stdout = await runSqlite(dbPath, sql, { json: true });
-  const rows = parseSqliteJson(stdout);
-  if (!rows.length) {
+  const row = queryGet(
+    dbPath,
+    `SELECT u.id, u.email, u.name, u.picture
+     FROM user_sessions s
+     INNER JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?
+       AND s.expires_at > ?
+     LIMIT 1`,
+    [tokenHash, now]
+  );
+  if (!row) {
     return null;
   }
-  const row = rows[0] || {};
   const user = {
     id: typeof row.id === 'string' ? row.id : '',
     email: typeof row.email === 'string' ? row.email : '',
@@ -2295,43 +2469,35 @@ async function readSessionUserFromRequest(dbPath, req) {
 
 async function upsertUser(dbPath, user) {
   const now = Date.now();
-  const sql = `
-    INSERT INTO users (id, email, name, picture, created_at, updated_at)
-    VALUES (
-      ${sqlString(user.id)},
-      ${sqlString(user.email || '')},
-      ${sqlString(user.name || '')},
-      ${sqlString(user.picture || '')},
-      ${now},
-      ${now}
-    )
-    ON CONFLICT(id) DO UPDATE SET
-      email = excluded.email,
-      name = excluded.name,
-      picture = excluded.picture,
-      updated_at = excluded.updated_at;
-  `;
-  await runSqlite(dbPath, sql);
+  execute(
+    dbPath,
+    `INSERT INTO users (id, email, name, picture, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       email = excluded.email,
+       name = excluded.name,
+       picture = excluded.picture,
+       updated_at = excluded.updated_at`,
+    [user.id, user.email || '', user.name || '', user.picture || '', now, now]
+  );
 }
 
 async function createUserSession(dbPath, userId, sessionToken, expiresAt) {
   const now = Date.now();
   const sessionHash = hashToken(sessionToken);
-  const sql = `
-    DELETE FROM user_sessions WHERE expires_at <= ${now};
-    INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at)
-    VALUES (
-      ${sqlString(sessionHash)},
-      ${sqlString(userId)},
-      ${now},
-      ${Math.max(now + 1, Math.trunc(expiresAt))}
-    )
-    ON CONFLICT(token_hash) DO UPDATE SET
-      user_id = excluded.user_id,
-      created_at = excluded.created_at,
-      expires_at = excluded.expires_at;
-  `;
-  await runSqlite(dbPath, sql);
+  const boundedExpiry = Math.max(now + 1, Math.trunc(expiresAt));
+  transaction(dbPath, (tx) => {
+    tx.execute('DELETE FROM user_sessions WHERE expires_at <= ?', [now]);
+    tx.execute(
+      `INSERT INTO user_sessions (token_hash, user_id, created_at, expires_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(token_hash) DO UPDATE SET
+         user_id = excluded.user_id,
+         created_at = excluded.created_at,
+         expires_at = excluded.expires_at`,
+      [sessionHash, userId, now, boundedExpiry]
+    );
+  });
 }
 
 async function deleteUserSession(dbPath, sessionToken) {
@@ -2339,11 +2505,7 @@ async function deleteUserSession(dbPath, sessionToken) {
     return;
   }
   const sessionHash = hashToken(sessionToken);
-  const sql = `
-    DELETE FROM user_sessions
-    WHERE token_hash = ${sqlString(sessionHash)};
-  `;
-  await runSqlite(dbPath, sql);
+  execute(dbPath, 'DELETE FROM user_sessions WHERE token_hash = ?', [sessionHash]);
 }
 
 function extractOpenAiText(payload) {
@@ -2441,7 +2603,7 @@ async function requestOpenAiJson({
   input,
   maxOutputTokens = 900
 }) {
-  const response = await fetch('https://api.openai.com/v1/responses', {
+  const response = await fetchWithTimeout('https://api.openai.com/v1/responses', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2449,11 +2611,12 @@ async function requestOpenAiJson({
     },
     body: JSON.stringify({
       model,
+      store: false,
       max_output_tokens: maxOutputTokens,
       instructions,
       input
     })
-  });
+  }, OPENAI_REQUEST_TIMEOUT_MS);
   const data = await safeParseJson(response);
   if (!response.ok) {
     throw createHttpError(response.status, data?.error?.message || 'OpenAI request failed');
@@ -2486,7 +2649,7 @@ async function requestOpenAiVocabResolution({
     .join('\n\n');
 
   try {
-    const response = await fetch('https://api.openai.com/v1/responses', {
+    const response = await fetchWithTimeout('https://api.openai.com/v1/responses', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -2494,11 +2657,12 @@ async function requestOpenAiVocabResolution({
       },
       body: JSON.stringify({
         model,
+        store: false,
         max_output_tokens: 180,
         instructions: VOCAB_RESOLUTION_SYSTEM_PROMPT,
         input
       })
-    });
+    }, OPENAI_REQUEST_TIMEOUT_MS);
     const data = await safeParseJson(response);
     if (!response.ok) {
       debug('OpenAI vocab resolution failed:', response.status, data?.error?.message || '');
@@ -2515,120 +2679,8 @@ function sqlString(value) {
   return `'${String(value).replace(/\0/g, '').replace(/'/g, "''")}'`;
 }
 
-async function runSqlite(dbPath, sql, { json = false } = {}) {
-  const queueKey = path.resolve(dbPath);
-  const previous = sqliteQueues.get(queueKey) || Promise.resolve();
-  const current = previous.then(() => runSqliteProcess(dbPath, sql, { json }));
-  const tail = current.catch(() => {});
-  sqliteQueues.set(queueKey, tail);
-  tail.finally(() => {
-    if (sqliteQueues.get(queueKey) === tail) {
-      sqliteQueues.delete(queueKey);
-    }
-  });
-  return await current;
-}
-
-async function runSqliteProcess(dbPath, sql, { json = false } = {}) {
-  const timeoutMs = Math.max(1000, Number(process.env.SQLITE_TIMEOUT_MS) || 12000);
-  const requestedBusyTimeoutMs = Number(process.env.SQLITE_BUSY_TIMEOUT_MS) || 8000;
-  const busyTimeoutMs = Math.max(0, Math.min(requestedBusyTimeoutMs, timeoutMs - 500));
-  const args = [
-    '-safe',
-    '-cmd',
-    `.timeout ${busyTimeoutMs}`,
-    ...(json ? ['-json'] : []),
-    '-bail',
-    dbPath
-  ];
-  const preview = sql.replace(/\s+/g, ' ').trim().slice(0, 160);
-  debug('sqlite3 start', { dbPath, json, timeoutMs, busyTimeoutMs, sql: preview });
-  return await new Promise((resolve, reject) => {
-    const child = spawn('sqlite3', args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let killTimer = null;
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => {
-        try {
-          child.kill('SIGKILL');
-        } catch (error) {
-          // Process may have already exited.
-        }
-      }, 2000);
-      killTimer.unref?.();
-    }, timeoutMs);
-
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-
-    child.stdout.on('data', (chunk) => {
-      stdout += chunk;
-    });
-
-    child.stderr.on('data', (chunk) => {
-      stderr += chunk;
-    });
-
-    child.on('error', (error) => {
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      debug('sqlite3 error', error?.message || error);
-      reject(error);
-    });
-
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      if (timedOut) {
-        const error = new Error('sqlite3 timed out');
-        error.code = 'ETIMEDOUT';
-        error.signal = signal;
-        debug('sqlite3 error', error.message);
-        reject(error);
-        return;
-      }
-      if (code !== 0) {
-        const stderrMessage = stderr.trim();
-        const error = new Error(
-          stderrMessage
-            ? `sqlite3 exited with code ${code}: ${stderrMessage}`
-            : `sqlite3 exited with code ${code}`
-        );
-        error.code = code;
-        error.stderr = stderrMessage;
-        error.sqlPreview = preview;
-        debug('sqlite3 error', error.message);
-        reject(error);
-        return;
-      }
-      if (stderr.trim()) {
-        debug('sqlite3 stderr', stderr.trim());
-      }
-      debug('sqlite3 done');
-      resolve(stdout);
-    });
-
-    if (child.stdin) {
-      child.stdin.on('error', (error) => {
-        if (error?.code !== 'EPIPE') {
-          debug('sqlite3 stdin error', error?.message || error);
-        }
-      });
-      child.stdin.write(sql);
-      child.stdin.end();
-    }
-  });
-}
-
 async function ensureVocabDb(dbPath) {
   const sql = `
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
     CREATE TABLE IF NOT EXISTS vocab_state (
       id INTEGER PRIMARY KEY CHECK (id = 1),
       payload TEXT NOT NULL,
@@ -2637,15 +2689,17 @@ async function ensureVocabDb(dbPath) {
     INSERT INTO vocab_state (id, payload, updated_at)
     VALUES (1, '[]', 0)
     ON CONFLICT(id) DO NOTHING;
+    CREATE TABLE IF NOT EXISTS user_vocab_state (
+      user_id TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
   `;
-  await runSqlite(dbPath, sql);
+  execSql(dbPath, sql);
 }
 
 async function ensureWorkspaceDb(dbPath) {
   const sql = `
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = NORMAL;
-    PRAGMA foreign_keys = ON;
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       email TEXT NOT NULL DEFAULT '',
@@ -2670,6 +2724,21 @@ async function ensureWorkspaceDb(dbPath) {
       updated_at INTEGER NOT NULL,
       FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS shared_workflows (
+      workflow_id TEXT PRIMARY KEY,
+      student_user_id TEXT NOT NULL,
+      teacher_user_id TEXT NOT NULL,
+      student_document_id TEXT NOT NULL,
+      teacher_document_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY (student_user_id) REFERENCES users(id) ON DELETE CASCADE,
+      FOREIGN KEY (teacher_user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_shared_workflows_student ON shared_workflows(student_user_id);
+    CREATE INDEX IF NOT EXISTS idx_shared_workflows_teacher ON shared_workflows(teacher_user_id);
     CREATE TABLE IF NOT EXISTS user_workspace_images (
       user_id TEXT NOT NULL,
       document_id TEXT NOT NULL,
@@ -2712,7 +2781,7 @@ async function ensureWorkspaceDb(dbPath) {
     CREATE INDEX IF NOT EXISTS idx_user_tutor_audio_session
       ON user_tutor_audio(user_id, session_id);
   `;
-  await runSqlite(dbPath, sql);
+  execSql(dbPath, sql);
 }
 
 function normalizeShareVocabList(items) {
@@ -3198,22 +3267,19 @@ async function findUserByEmail(dbPath, email) {
   if (!normalizedEmail) {
     return null;
   }
-  const sql = `
-    SELECT id, email, name, picture
-    FROM users
-    WHERE lower(email) = ${sqlString(normalizedEmail)}
-    LIMIT 1;
-  `;
-  const stdout = await runSqlite(dbPath, sql, { json: true });
-  const rows = parseSqliteJson(stdout);
-  if (!rows.length) {
+  const row = queryGet(
+    dbPath,
+    'SELECT id, email, name, picture FROM users WHERE lower(email) = ? LIMIT 1',
+    [normalizedEmail]
+  );
+  if (!row) {
     return null;
   }
   return {
-    id: typeof rows[0]?.id === 'string' ? rows[0].id : '',
-    email: typeof rows[0]?.email === 'string' ? rows[0].email : '',
-    name: typeof rows[0]?.name === 'string' ? rows[0].name : '',
-    picture: typeof rows[0]?.picture === 'string' ? rows[0].picture : ''
+    id: typeof row.id === 'string' ? row.id : '',
+    email: typeof row.email === 'string' ? row.email : '',
+    name: typeof row.name === 'string' ? row.name : '',
+    picture: typeof row.picture === 'string' ? row.picture : ''
   };
 }
 
@@ -3222,23 +3288,110 @@ async function findUserById(dbPath, id) {
   if (!userId) {
     return null;
   }
-  const sql = `
-    SELECT id, email, name, picture
-    FROM users
-    WHERE id = ${sqlString(userId)}
-    LIMIT 1;
-  `;
-  const stdout = await runSqlite(dbPath, sql, { json: true });
-  const rows = parseSqliteJson(stdout);
-  if (!rows.length) {
+  const row = queryGet(
+    dbPath,
+    'SELECT id, email, name, picture FROM users WHERE id = ? LIMIT 1',
+    [userId]
+  );
+  if (!row) {
     return null;
   }
   return {
-    id: typeof rows[0]?.id === 'string' ? rows[0].id : '',
-    email: typeof rows[0]?.email === 'string' ? rows[0].email : '',
-    name: typeof rows[0]?.name === 'string' ? rows[0].name : '',
-    picture: typeof rows[0]?.picture === 'string' ? rows[0].picture : ''
+    id: typeof row.id === 'string' ? row.id : '',
+    email: typeof row.email === 'string' ? row.email : '',
+    name: typeof row.name === 'string' ? row.name : '',
+    picture: typeof row.picture === 'string' ? row.picture : ''
   };
+}
+
+function readSharedWorkflowRow(tx, workflowId) {
+  if (!workflowId) return null;
+  return tx.queryGet(
+    `SELECT workflow_id, student_user_id, teacher_user_id, student_document_id,
+            teacher_document_id, status, version, created_at, updated_at
+     FROM shared_workflows
+     WHERE workflow_id = ?
+     LIMIT 1`,
+    [workflowId]
+  );
+}
+
+function upsertSharedWorkflowRow(tx, {
+  workflowId,
+  studentUserId,
+  teacherUserId,
+  studentDocumentId,
+  teacherDocumentId,
+  status,
+  version,
+  createdAt,
+  updatedAt
+}) {
+  tx.execute(
+    `INSERT INTO shared_workflows (
+       workflow_id, student_user_id, teacher_user_id, student_document_id,
+       teacher_document_id, status, version, created_at, updated_at
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(workflow_id) DO UPDATE SET
+       student_document_id = excluded.student_document_id,
+       teacher_document_id = excluded.teacher_document_id,
+       status = excluded.status,
+       version = excluded.version,
+       updated_at = excluded.updated_at`,
+    [
+      workflowId,
+      studentUserId,
+      teacherUserId,
+      studentDocumentId,
+      teacherDocumentId,
+      status,
+      Math.max(1, Math.trunc(version || 1)),
+      Math.trunc(createdAt || updatedAt || Date.now()),
+      Math.trunc(updatedAt || Date.now())
+    ]
+  );
+}
+
+function findLegacyVerifiedWorkflow(tx, workflowId, actorId, actorDoc, partnerId) {
+  if (!workflowId || !actorId || !partnerId || actorId === partnerId) {
+    return null;
+  }
+  const partnerWorkspace = readUserWorkspaceTx(tx, partnerId);
+  const partnerDocuments = normalizeWorkspaceDocumentList(partnerWorkspace?.documents);
+  const partnerDoc = partnerDocuments.find((entry) => entry.workflow?.id === workflowId);
+  if (!partnerDoc?.workflow || !actorDoc?.workflow) {
+    return null;
+  }
+  const actorWf = normalizeDocumentWorkflow(actorDoc.workflow);
+  const partnerWf = normalizeDocumentWorkflow(partnerDoc.workflow);
+  if (!actorWf || !partnerWf) {
+    return null;
+  }
+  const actorIsStudent = actorWf.role === 'student' && partnerWf.role === 'teacher' && actorWf.ownerUserId === actorId && partnerWf.ownerUserId === actorId;
+  const actorIsTeacher = actorWf.role === 'teacher' && partnerWf.role === 'student' && actorWf.ownerUserId === partnerId && partnerWf.ownerUserId === partnerId;
+  if (!actorIsStudent && !actorIsTeacher) {
+    return null;
+  }
+  const studentUserId = actorIsStudent ? actorId : partnerId;
+  const teacherUserId = actorIsStudent ? partnerId : actorId;
+  const studentDocumentId = actorIsStudent ? actorDoc.id : partnerDoc.id;
+  const teacherDocumentId = actorIsStudent ? partnerDoc.id : actorDoc.id;
+  const version = Math.max(actorWf.version || 1, partnerWf.version || 1);
+  const status = normalizeWorkflowStatus(actorWf.status || partnerWf.status, 'submitted');
+  const now = Date.now();
+  upsertSharedWorkflowRow(tx, {
+    workflowId,
+    studentUserId,
+    teacherUserId,
+    studentDocumentId,
+    teacherDocumentId,
+    status,
+    version,
+    createdAt: Math.min(actorDoc.createdAt || now, partnerDoc.createdAt || now),
+    updatedAt: now
+  });
+  return readSharedWorkflowRow(tx, workflowId);
 }
 
 async function shareDocumentWithGoogleUser(dbPath, {
@@ -3255,162 +3408,206 @@ async function shareDocumentWithGoogleUser(dbPath, {
     throw createHttpError(400, 'Invalid document payload');
   }
 
-  const incomingWorkflow = normalizeDocumentWorkflow(normalizedDocument.workflow);
-  const workflowId = incomingWorkflow?.id || createWorkflowId(sender.id, recipient.id, sourceDocumentId);
-  const ownerUserId = incomingWorkflow?.ownerUserId || sender.id;
-  const ownerEmail = (incomingWorkflow?.ownerEmail || normalizeEmail(sender.email)).slice(0, 320);
-  const ownerName = (incomingWorkflow?.ownerName || (typeof sender.name === 'string' ? sender.name : '')).slice(0, 160);
-  const senderRole = ownerUserId === sender.id ? 'student' : 'teacher';
-  const recipientRole = senderRole === 'student' ? 'teacher' : 'student';
-  const isWorkflowUpdate = Boolean(incomingWorkflow?.id);
-  if (isWorkflowUpdate && senderRole !== 'student') {
-    throw createHttpError(403, 'Only students can update an active submission');
-  }
-  if (isWorkflowUpdate && incomingWorkflow.status !== 'submitted') {
-    throw createHttpError(409, 'This review changed. Refresh before updating the submission.');
-  }
-  const nextStatus = senderRole === 'student'
-    ? 'submitted'
-    : normalizeWorkflowStatus(incomingWorkflow?.status, 'reviewed');
-  const nextVersion = Number.isFinite(incomingWorkflow?.version)
-    ? Math.max(1, Math.trunc(incomingWorkflow.version) + 1)
-    : 1;
-  const workflowEvent = createWorkflowEvent({
-    action: incomingWorkflow?.id ? 'share_update' : 'share_start',
-    status: nextStatus,
-    actor: sender,
-    actorRole: senderRole,
-    createdAt: now
+  return transaction(dbPath, (tx) => {
+    const senderWorkspace = readUserWorkspaceTx(tx, sender.id);
+    const senderDocuments = normalizeWorkspaceDocumentList(senderWorkspace?.documents);
+    const senderIndex = senderDocuments.findIndex((entry) => entry.id === sourceDocumentId);
+    const senderExistingDoc = senderIndex >= 0 ? senderDocuments[senderIndex] : null;
+    const senderExistingWorkflow = senderExistingDoc
+      ? normalizeDocumentWorkflow(senderExistingDoc.workflow)
+      : null;
+
+    const incomingWorkflow = normalizeDocumentWorkflow(normalizedDocument.workflow);
+    const requestedWorkflowId = senderExistingWorkflow?.id || incomingWorkflow?.id || '';
+    let authoritativeWorkflow = requestedWorkflowId ? readSharedWorkflowRow(tx, requestedWorkflowId) : null;
+    if (!authoritativeWorkflow && requestedWorkflowId && senderExistingDoc) {
+      authoritativeWorkflow = findLegacyVerifiedWorkflow(
+        tx,
+        requestedWorkflowId,
+        sender.id,
+        senderExistingDoc,
+        recipient.id
+      );
+    }
+
+    const isWorkflowUpdate = Boolean(authoritativeWorkflow);
+    if (incomingWorkflow?.id && !authoritativeWorkflow && senderExistingWorkflow?.id !== incomingWorkflow.id) {
+      throw createHttpError(403, 'Invalid or unauthorized workflow');
+    }
+
+    if (isWorkflowUpdate) {
+      if (authoritativeWorkflow.student_user_id !== sender.id) {
+        throw createHttpError(403, 'Only students can update an active submission');
+      }
+      if (authoritativeWorkflow.teacher_user_id !== recipient.id) {
+        throw createHttpError(403, 'Workflow recipient does not match this submission');
+      }
+      if (authoritativeWorkflow.status !== 'submitted') {
+        throw createHttpError(409, 'This review changed. Refresh before updating the submission.');
+      }
+      if (incomingWorkflow && !isSameWorkflowSnapshot(senderExistingWorkflow, incomingWorkflow)) {
+        throw createHttpError(409, 'This review changed. Refresh before updating the submission.');
+      }
+    }
+
+    const recipientWorkspace = readUserWorkspaceTx(tx, recipient.id);
+    const recipientDocuments = normalizeWorkspaceDocumentList(recipientWorkspace?.documents);
+    const workflowId = authoritativeWorkflow?.workflow_id
+      || createWorkflowId(sender.id, recipient.id, sourceDocumentId);
+    const recipientIndex = recipientDocuments.findIndex((entry) => entry.workflow?.id === workflowId);
+    const recipientExistingWorkflow = recipientIndex >= 0
+      ? normalizeDocumentWorkflow(recipientDocuments[recipientIndex]?.workflow)
+      : null;
+
+    if (isWorkflowUpdate) {
+      const compareSnapshot = incomingWorkflow || senderExistingWorkflow;
+      if (compareSnapshot && !isSameWorkflowSnapshot(recipientExistingWorkflow, compareSnapshot)) {
+        throw createHttpError(409, 'This review changed. Refresh before updating the submission.');
+      }
+      if (hasPendingWorkflowEdits(recipientDocuments[recipientIndex], recipientExistingWorkflow)) {
+        throw createHttpError(409, 'The reviewer has unsent edits. Ask them to return the review before updating the submission.');
+      }
+    }
+
+    // Never evict recipient's existing documents when adding a new shared copy.
+    if (recipientIndex === -1 && recipientDocuments.length >= MAX_WORKSPACE_DOCUMENTS) {
+      throw createHttpError(409, 'Recipient workspace has reached its document limit.');
+    }
+
+    const ownerUserId = sender.id;
+    const ownerEmail = normalizeEmail(sender.email).slice(0, 320);
+    const ownerName = (typeof sender.name === 'string' ? sender.name : '').slice(0, 160);
+    const senderRole = 'student';
+    const recipientRole = 'teacher';
+    const nextStatus = 'submitted';
+    const nextVersion = authoritativeWorkflow
+      ? Math.max(1, Math.trunc(authoritativeWorkflow.version) + 1)
+      : 1;
+    const baseEvents = senderExistingWorkflow?.events || [];
+    const workflowEvent = createWorkflowEvent({
+      action: isWorkflowUpdate ? 'share_update' : 'share_start',
+      status: nextStatus,
+      actor: sender,
+      actorRole: senderRole,
+      createdAt: now
+    });
+    const workflowEvents = appendWorkflowEvent(baseEvents, workflowEvent);
+
+    const senderWorkflow = normalizeDocumentWorkflow({
+      id: workflowId,
+      role: senderRole,
+      status: nextStatus,
+      ownerUserId,
+      ownerEmail,
+      ownerName,
+      partnerUserId: recipient.id,
+      partnerEmail: normalizeEmail(recipient.email).slice(0, 320),
+      partnerName: typeof recipient.name === 'string' ? recipient.name.slice(0, 160) : '',
+      lastTransitionAt: now,
+      lastActorUserId: sender.id,
+      lastActorEmail: ownerEmail,
+      lastActorName: ownerName,
+      lastActorRole: senderRole,
+      version: nextVersion,
+      events: workflowEvents
+    });
+
+    const recipientWorkflow = normalizeDocumentWorkflow({
+      ...senderWorkflow,
+      role: recipientRole,
+      partnerUserId: sender.id,
+      partnerEmail: ownerEmail,
+      partnerName: ownerName
+    });
+
+    const senderCreatedAt = senderIndex >= 0 && Number.isFinite(senderDocuments[senderIndex]?.createdAt)
+      ? Math.trunc(senderDocuments[senderIndex].createdAt)
+      : now;
+    const senderDocument = {
+      ...normalizedDocument,
+      id: sourceDocumentId,
+      workflow: senderWorkflow,
+      sharedSourceId: sourceDocumentId,
+      sharedAt: now,
+      createdAt: senderCreatedAt,
+      updatedAt: now,
+      correctionsBaseText: normalizedDocument.text
+    };
+    if (senderIndex === -1) {
+      senderDocuments.unshift(senderDocument);
+    } else {
+      senderDocuments.splice(senderIndex, 1, senderDocument);
+    }
+
+    const senderActiveDocumentId = typeof senderWorkspace?.activeDocumentId === 'string'
+      ? senderWorkspace.activeDocumentId
+      : '';
+    writeUserWorkspaceTx(tx, sender.id, {
+      documents: senderDocuments,
+      activeDocumentId: senderActiveDocumentId && senderDocuments.some((entry) => entry.id === senderActiveDocumentId)
+        ? senderActiveDocumentId
+        : sourceDocumentId,
+      updatedAt: now
+    }, { trustWorkflow: true });
+
+    const sharedDocumentId = recipientIndex >= 0
+      ? recipientDocuments[recipientIndex].id
+      : (authoritativeWorkflow?.teacher_document_id || createWorkflowParticipantDocumentId(workflowId, recipient.id));
+    const recipientCreatedAt = recipientIndex >= 0 && Number.isFinite(recipientDocuments[recipientIndex]?.createdAt)
+      ? Math.trunc(recipientDocuments[recipientIndex].createdAt)
+      : now;
+    const senderDocumentForRecipient = hydrateDocumentImageSourcesTx(tx, sender.id, senderDocument);
+    const sharedDocument = {
+      ...senderDocumentForRecipient,
+      id: sharedDocumentId,
+      workflow: recipientWorkflow,
+      sharedByUserId: sender.id,
+      sharedByEmail: ownerEmail,
+      sharedByName: ownerName,
+      sharedSourceId: sourceDocumentId,
+      sharedAt: now,
+      createdAt: recipientCreatedAt,
+      updatedAt: now,
+      correctionsBaseText: senderDocumentForRecipient.text
+    };
+
+    if (recipientIndex === -1) {
+      recipientDocuments.unshift(sharedDocument);
+    } else {
+      recipientDocuments.splice(recipientIndex, 1, sharedDocument);
+    }
+
+    const recipientActiveDocumentId = typeof recipientWorkspace?.activeDocumentId === 'string'
+      ? recipientWorkspace.activeDocumentId
+      : '';
+    writeUserWorkspaceTx(tx, recipient.id, {
+      documents: recipientDocuments,
+      activeDocumentId: recipientActiveDocumentId && recipientDocuments.some((entry) => entry.id === recipientActiveDocumentId)
+        ? recipientActiveDocumentId
+        : (recipientDocuments[0]?.id || ''),
+      updatedAt: now
+    }, { trustWorkflow: true });
+
+    upsertSharedWorkflowRow(tx, {
+      workflowId,
+      studentUserId: sender.id,
+      teacherUserId: recipient.id,
+      studentDocumentId: sourceDocumentId,
+      teacherDocumentId: sharedDocumentId,
+      status: nextStatus,
+      version: nextVersion,
+      createdAt: authoritativeWorkflow?.created_at || now,
+      updatedAt: now
+    });
+
+    return {
+      sharedDocumentId,
+      workflowId,
+      status: nextStatus,
+      senderDocument,
+      updatedAt: now
+    };
   });
-  const workflowEvents = appendWorkflowEvent(incomingWorkflow?.events, workflowEvent);
-
-  const senderWorkflow = normalizeDocumentWorkflow({
-    id: workflowId,
-    role: senderRole,
-    status: nextStatus,
-    ownerUserId,
-    ownerEmail,
-    ownerName,
-    partnerUserId: recipient.id,
-    partnerEmail: normalizeEmail(recipient.email).slice(0, 320),
-    partnerName: typeof recipient.name === 'string' ? recipient.name.slice(0, 160) : '',
-    lastTransitionAt: now,
-    lastActorUserId: sender.id,
-    lastActorEmail: normalizeEmail(sender.email).slice(0, 320),
-    lastActorName: typeof sender.name === 'string' ? sender.name.slice(0, 160) : '',
-    lastActorRole: senderRole,
-    version: nextVersion,
-    events: workflowEvents
-  });
-
-  const recipientWorkflow = normalizeDocumentWorkflow({
-    ...senderWorkflow,
-    role: recipientRole,
-    partnerUserId: sender.id,
-    partnerEmail: normalizeEmail(sender.email).slice(0, 320),
-    partnerName: typeof sender.name === 'string' ? sender.name.slice(0, 160) : ''
-  });
-
-  const senderWorkspace = await readUserWorkspace(dbPath, sender.id);
-  const senderDocuments = normalizeWorkspaceDocumentList(senderWorkspace?.documents);
-  const senderIndex = senderDocuments.findIndex((entry) => entry.id === sourceDocumentId);
-  const senderExistingWorkflow = senderIndex >= 0
-    ? normalizeDocumentWorkflow(senderDocuments[senderIndex]?.workflow)
-    : null;
-  if (isWorkflowUpdate && !isSameWorkflowSnapshot(senderExistingWorkflow, incomingWorkflow)) {
-    throw createHttpError(409, 'This review changed. Refresh before updating the submission.');
-  }
-  const senderCreatedAt = senderIndex >= 0 && Number.isFinite(senderDocuments[senderIndex]?.createdAt)
-    ? Math.trunc(senderDocuments[senderIndex].createdAt)
-    : now;
-  const senderDocument = {
-    ...normalizedDocument,
-    id: sourceDocumentId,
-    workflow: senderWorkflow,
-    sharedSourceId: sourceDocumentId,
-    sharedAt: now,
-    createdAt: senderCreatedAt,
-    updatedAt: now
-  };
-  if (senderRole === 'student') {
-    senderDocument.correctionsBaseText = senderDocument.text;
-  }
-  if (senderIndex === -1) {
-    senderDocuments.unshift(senderDocument);
-  } else {
-    senderDocuments.splice(senderIndex, 1, senderDocument);
-  }
-
-  const senderActiveDocumentId = typeof senderWorkspace?.activeDocumentId === 'string'
-    ? senderWorkspace.activeDocumentId
-    : '';
-  await writeUserWorkspace(dbPath, sender.id, {
-    documents: senderDocuments,
-    activeDocumentId: senderActiveDocumentId && senderDocuments.some((entry) => entry.id === senderActiveDocumentId)
-      ? senderActiveDocumentId
-      : sourceDocumentId,
-    updatedAt: now
-  });
-
-  const recipientWorkspace = await readUserWorkspace(dbPath, recipient.id);
-  const recipientDocuments = normalizeWorkspaceDocumentList(recipientWorkspace?.documents);
-  const recipientIndex = recipientDocuments.findIndex((entry) => entry.workflow?.id === workflowId);
-  const recipientExistingWorkflow = recipientIndex >= 0
-    ? normalizeDocumentWorkflow(recipientDocuments[recipientIndex]?.workflow)
-    : null;
-  if (isWorkflowUpdate && !isSameWorkflowSnapshot(recipientExistingWorkflow, incomingWorkflow)) {
-    throw createHttpError(409, 'This review changed. Refresh before updating the submission.');
-  }
-  if (isWorkflowUpdate && hasPendingWorkflowEdits(recipientDocuments[recipientIndex], recipientExistingWorkflow)) {
-    throw createHttpError(409, 'The reviewer has unsent edits. Ask them to return the review before updating the submission.');
-  }
-  const sharedDocumentId = recipientIndex >= 0
-    ? recipientDocuments[recipientIndex].id
-    : createWorkflowParticipantDocumentId(workflowId, recipient.id);
-  const recipientCreatedAt = recipientIndex >= 0 && Number.isFinite(recipientDocuments[recipientIndex]?.createdAt)
-    ? Math.trunc(recipientDocuments[recipientIndex].createdAt)
-    : now;
-  const senderDocumentForRecipient = await hydrateDocumentImageSources(dbPath, sender.id, senderDocument);
-  const sharedDocument = {
-    ...senderDocumentForRecipient,
-    id: sharedDocumentId,
-    workflow: recipientWorkflow,
-    sharedByUserId: sender.id,
-    sharedByEmail: normalizeEmail(sender.email).slice(0, 320),
-    sharedByName: typeof sender.name === 'string' ? sender.name.slice(0, 160) : '',
-    sharedSourceId: sourceDocumentId,
-    sharedAt: now,
-    createdAt: recipientCreatedAt,
-    updatedAt: now
-  };
-  if (senderRole === 'student') {
-    sharedDocument.correctionsBaseText = sharedDocument.text;
-  }
-
-  if (recipientIndex === -1) {
-    recipientDocuments.unshift(sharedDocument);
-  } else {
-    recipientDocuments.splice(recipientIndex, 1, sharedDocument);
-  }
-
-  const recipientActiveDocumentId = typeof recipientWorkspace?.activeDocumentId === 'string'
-    ? recipientWorkspace.activeDocumentId
-    : '';
-  await writeUserWorkspace(dbPath, recipient.id, {
-    documents: recipientDocuments,
-    activeDocumentId: recipientActiveDocumentId && recipientDocuments.some((entry) => entry.id === recipientActiveDocumentId)
-      ? recipientActiveDocumentId
-      : (recipientDocuments[0]?.id || ''),
-    updatedAt: now
-  });
-
-  return {
-    sharedDocumentId,
-    workflowId,
-    status: nextStatus,
-    senderDocument,
-    updatedAt: now
-  };
 }
 
 async function transitionSharedWorkflow(dbPath, {
@@ -3431,199 +3628,225 @@ async function transitionSharedWorkflow(dbPath, {
     throw createHttpError(400, 'Invalid document payload');
   }
 
-  const actorWorkspace = await readUserWorkspace(dbPath, actor.id);
-  const actorDocuments = normalizeWorkspaceDocumentList(actorWorkspace?.documents);
-  const actorIndex = actorDocuments.findIndex((entry) => entry.id === sourceDocumentId);
-  const existingActorDocument = actorIndex >= 0 ? actorDocuments[actorIndex] : null;
-  if (!existingActorDocument) {
-    throw createHttpError(404, 'Document not found');
-  }
-
-  const actorDocument = {
-    ...existingActorDocument,
-    ...actorInputDocument,
-    id: sourceDocumentId,
-    createdAt: actorIndex >= 0 && Number.isFinite(existingActorDocument?.createdAt)
-      ? Math.trunc(existingActorDocument.createdAt)
-      : now,
-    updatedAt: now
-  };
-  const workflow = normalizeDocumentWorkflow(existingActorDocument?.workflow || actorInputDocument.workflow);
-  if (!workflow || !workflow.id) {
-    throw createHttpError(400, 'This document is not in a shared workflow');
-  }
-
-  const declaredActorRole = normalizeWorkflowRole(workflow.role, '');
-  let actorIsOwner = workflow.ownerUserId && workflow.ownerUserId === actor.id;
-  let actorIsPartner = workflow.partnerUserId && workflow.partnerUserId === actor.id;
-  if (!actorIsOwner && !actorIsPartner && declaredActorRole === 'student') {
-    actorIsOwner = true;
-  }
-  if (!actorIsOwner && !actorIsPartner && declaredActorRole === 'teacher') {
-    actorIsPartner = true;
-  }
-  if (!actorIsOwner && !actorIsPartner && actorInputDocument) {
-    const sharedByUserId = actorInputDocument.sharedByUserId || workflow.lastActorUserId || '';
-    if (sharedByUserId) {
-      if (sharedByUserId === actor.id) {
-        actorIsPartner = true;
-      } else if (!declaredActorRole) {
-        actorIsOwner = true;
-      }
+  return transaction(dbPath, (tx) => {
+    const actorWorkspace = readUserWorkspaceTx(tx, actor.id);
+    const actorDocuments = normalizeWorkspaceDocumentList(actorWorkspace?.documents);
+    const actorIndex = actorDocuments.findIndex((entry) => entry.id === sourceDocumentId);
+    const existingActorDocument = actorIndex >= 0 ? actorDocuments[actorIndex] : null;
+    if (!existingActorDocument) {
+      throw createHttpError(404, 'Document not found');
     }
-  }
-  if (!actorIsOwner && !actorIsPartner) {
-    throw createHttpError(403, 'You are not part of this workflow');
-  }
 
-  const actorRole = actorIsOwner ? 'student' : 'teacher';
-  if (actorRole === 'student' && !STUDENT_WORKFLOW_ACTIONS.has(normalizedAction)) {
-    throw createHttpError(403, 'Only submit/finalize actions are allowed for students');
-  }
-  if (actorRole === 'teacher' && !TEACHER_WORKFLOW_ACTIONS.has(normalizedAction)) {
-    throw createHttpError(403, 'Only teacher return action is allowed');
-  }
+    const storedWorkflow = normalizeDocumentWorkflow(existingActorDocument.workflow);
+    const workflowId = storedWorkflow?.id || '';
+    if (!workflowId) {
+      throw createHttpError(400, 'This document is not in a shared workflow');
+    }
 
-  const partnerUserId = actorIsOwner
-    ? (workflow.partnerUserId || workflow.lastActorUserId || actorInputDocument?.sharedByUserId || '')
-    : (workflow.ownerUserId || actorInputDocument?.sharedByUserId || '');
-  if (!partnerUserId) {
-    throw createHttpError(400, 'Workflow partner is missing');
-  }
-  const partner = await findUserById(dbPath, partnerUserId);
-  if (!partner) {
-    throw createHttpError(404, 'Workflow partner not found');
-  }
+    let authoritativeWorkflow = readSharedWorkflowRow(tx, workflowId);
+    if (!authoritativeWorkflow && storedWorkflow?.partnerUserId) {
+      authoritativeWorkflow = findLegacyVerifiedWorkflow(
+        tx,
+        workflowId,
+        actor.id,
+        existingActorDocument,
+        storedWorkflow.partnerUserId
+      );
+    }
+    if (!authoritativeWorkflow) {
+      throw createHttpError(403, 'You are not authorized for this workflow');
+    }
 
-  const ownerUserId = actorRole === 'student'
-    ? actor.id
-    : (workflow.ownerUserId || partner.id);
-  const ownerEmail = actorRole === 'student'
-    ? normalizeEmail(actor.email).slice(0, 320)
-    : (workflow.ownerEmail || normalizeEmail(partner.email)).slice(0, 320);
-  const ownerName = actorRole === 'student'
-    ? (typeof actor.name === 'string' ? actor.name.slice(0, 160) : '')
-    : (workflow.ownerName || (typeof partner.name === 'string' ? partner.name.slice(0, 160) : '')).slice(0, 160);
-  const nextStatus = resolveWorkflowStatusForAction(normalizedAction);
-  const nextVersion = Number.isFinite(workflow.version)
-    ? Math.max(1, Math.trunc(workflow.version) + 1)
-    : 1;
-  const workflowEvent = createWorkflowEvent({
-    action: normalizedAction,
-    status: nextStatus,
-    actor,
-    actorRole,
-    createdAt: now
-  });
-  const workflowEvents = appendWorkflowEvent(workflow.events, workflowEvent);
+    const actorIsStudent = authoritativeWorkflow.student_user_id === actor.id;
+    const actorIsTeacher = authoritativeWorkflow.teacher_user_id === actor.id;
+    if (!actorIsStudent && !actorIsTeacher) {
+      throw createHttpError(403, 'You are not part of this workflow');
+    }
 
-  const actorWorkflow = normalizeDocumentWorkflow({
-    id: workflow.id,
-    role: actorRole,
-    status: nextStatus,
-    ownerUserId,
-    ownerEmail,
-    ownerName,
-    partnerUserId: partner.id,
-    partnerEmail: normalizeEmail(partner.email).slice(0, 320),
-    partnerName: typeof partner.name === 'string' ? partner.name.slice(0, 160) : '',
-    lastTransitionAt: now,
-    lastActorUserId: actor.id,
-    lastActorEmail: normalizeEmail(actor.email).slice(0, 320),
-    lastActorName: typeof actor.name === 'string' ? actor.name.slice(0, 160) : '',
-    lastActorRole: actorRole,
-    version: nextVersion,
-    events: workflowEvents
-  });
+    const actorRole = actorIsStudent ? 'student' : 'teacher';
+    if (actorRole === 'student' && !STUDENT_WORKFLOW_ACTIONS.has(normalizedAction)) {
+      throw createHttpError(403, 'Only submit/finalize actions are allowed for students');
+    }
+    if (actorRole === 'teacher' && !TEACHER_WORKFLOW_ACTIONS.has(normalizedAction)) {
+      throw createHttpError(403, 'Only teacher return action is allowed');
+    }
 
-  const partnerRole = actorRole === 'student' ? 'teacher' : 'student';
-  const partnerWorkflow = normalizeDocumentWorkflow({
-    ...actorWorkflow,
-    role: partnerRole,
-    partnerUserId: actor.id,
-    partnerEmail: normalizeEmail(actor.email).slice(0, 320),
-    partnerName: typeof actor.name === 'string' ? actor.name.slice(0, 160) : ''
-  });
+    const clientWorkflow = normalizeDocumentWorkflow(actorInputDocument.workflow);
+    if (
+      clientWorkflow?.version
+      && Math.trunc(clientWorkflow.version) !== Math.trunc(authoritativeWorkflow.version)
+    ) {
+      throw createHttpError(409, 'This review changed. Refresh before continuing.');
+    }
 
-  actorDocument.workflow = actorWorkflow;
-  actorDocument.sharedByUserId = actorRole === 'teacher' ? actor.id : (actorDocument.sharedByUserId || '');
-  actorDocument.sharedByEmail = actorRole === 'teacher'
-    ? normalizeEmail(actor.email).slice(0, 320)
-    : (actorDocument.sharedByEmail || '');
-  actorDocument.sharedByName = actorRole === 'teacher'
-    ? (typeof actor.name === 'string' ? actor.name.slice(0, 160) : '')
-    : (actorDocument.sharedByName || '');
-  actorDocument.sharedSourceId = sourceDocumentId;
-  actorDocument.sharedAt = now;
-  if (actorRole === 'student') {
-    actorDocument.correctionsBaseText = actorDocument.text;
-  }
+    const partnerUserId = actorIsStudent
+      ? authoritativeWorkflow.teacher_user_id
+      : authoritativeWorkflow.student_user_id;
+    const partnerRow = tx.queryGet(
+      'SELECT id, email, name, picture FROM users WHERE id = ? LIMIT 1',
+      [partnerUserId]
+    );
+    if (!partnerRow) {
+      throw createHttpError(404, 'Workflow partner not found');
+    }
+    const partner = {
+      id: typeof partnerRow.id === 'string' ? partnerRow.id : '',
+      email: typeof partnerRow.email === 'string' ? partnerRow.email : '',
+      name: typeof partnerRow.name === 'string' ? partnerRow.name : '',
+      picture: typeof partnerRow.picture === 'string' ? partnerRow.picture : ''
+    };
 
-  if (actorIndex === -1) {
-    actorDocuments.unshift(actorDocument);
-  } else {
+    const partnerWorkspace = readUserWorkspaceTx(tx, partner.id);
+    const partnerDocuments = normalizeWorkspaceDocumentList(partnerWorkspace?.documents);
+    const expectedPartnerDocId = actorIsStudent
+      ? authoritativeWorkflow.teacher_document_id
+      : authoritativeWorkflow.student_document_id;
+    const partnerIndex = partnerDocuments.findIndex(
+      (entry) => entry.workflow?.id === workflowId || entry.id === expectedPartnerDocId
+    );
+    if (partnerIndex === -1 && partnerDocuments.length >= MAX_WORKSPACE_DOCUMENTS) {
+      throw createHttpError(409, 'Partner workspace has reached its document limit.');
+    }
+
+    const ownerUserId = authoritativeWorkflow.student_user_id;
+    const ownerEmail = actorIsStudent
+      ? normalizeEmail(actor.email).slice(0, 320)
+      : normalizeEmail(partner.email).slice(0, 320);
+    const ownerName = actorIsStudent
+      ? (typeof actor.name === 'string' ? actor.name.slice(0, 160) : '')
+      : (typeof partner.name === 'string' ? partner.name.slice(0, 160) : '');
+    const nextStatus = resolveWorkflowStatusForAction(normalizedAction);
+    const nextVersion = Math.max(1, Math.trunc(authoritativeWorkflow.version) + 1);
+    const workflowEvent = createWorkflowEvent({
+      action: normalizedAction,
+      status: nextStatus,
+      actor,
+      actorRole,
+      createdAt: now
+    });
+    const workflowEvents = appendWorkflowEvent(storedWorkflow?.events, workflowEvent);
+
+    const actorWorkflow = normalizeDocumentWorkflow({
+      id: workflowId,
+      role: actorRole,
+      status: nextStatus,
+      ownerUserId,
+      ownerEmail,
+      ownerName,
+      partnerUserId: partner.id,
+      partnerEmail: normalizeEmail(partner.email).slice(0, 320),
+      partnerName: typeof partner.name === 'string' ? partner.name.slice(0, 160) : '',
+      lastTransitionAt: now,
+      lastActorUserId: actor.id,
+      lastActorEmail: normalizeEmail(actor.email).slice(0, 320),
+      lastActorName: typeof actor.name === 'string' ? actor.name.slice(0, 160) : '',
+      lastActorRole: actorRole,
+      version: nextVersion,
+      events: workflowEvents
+    });
+
+    const partnerRole = actorRole === 'student' ? 'teacher' : 'student';
+    const partnerWorkflow = normalizeDocumentWorkflow({
+      ...actorWorkflow,
+      role: partnerRole,
+      partnerUserId: actor.id,
+      partnerEmail: normalizeEmail(actor.email).slice(0, 320),
+      partnerName: typeof actor.name === 'string' ? actor.name.slice(0, 160) : ''
+    });
+
+    const actorDocument = {
+      ...existingActorDocument,
+      ...actorInputDocument,
+      id: sourceDocumentId,
+      workflow: actorWorkflow,
+      sharedByUserId: actorRole === 'teacher' ? actor.id : (existingActorDocument.sharedByUserId || ''),
+      sharedByEmail: actorRole === 'teacher'
+        ? normalizeEmail(actor.email).slice(0, 320)
+        : (existingActorDocument.sharedByEmail || ''),
+      sharedByName: actorRole === 'teacher'
+        ? (typeof actor.name === 'string' ? actor.name.slice(0, 160) : '')
+        : (existingActorDocument.sharedByName || ''),
+      sharedSourceId: sourceDocumentId,
+      sharedAt: now,
+      createdAt: Number.isFinite(existingActorDocument?.createdAt)
+        ? Math.trunc(existingActorDocument.createdAt)
+        : now,
+      updatedAt: now
+    };
+    if (actorRole === 'student') {
+      actorDocument.correctionsBaseText = actorDocument.text;
+    }
+
     actorDocuments.splice(actorIndex, 1, actorDocument);
-  }
+    const actorActiveDocumentId = typeof actorWorkspace?.activeDocumentId === 'string'
+      ? actorWorkspace.activeDocumentId
+      : '';
+    writeUserWorkspaceTx(tx, actor.id, {
+      documents: actorDocuments,
+      activeDocumentId: actorActiveDocumentId && actorDocuments.some((entry) => entry.id === actorActiveDocumentId)
+        ? actorActiveDocumentId
+        : sourceDocumentId,
+      updatedAt: now
+    }, { trustWorkflow: true });
 
-  const actorActiveDocumentId = typeof actorWorkspace?.activeDocumentId === 'string'
-    ? actorWorkspace.activeDocumentId
-    : '';
-  await writeUserWorkspace(dbPath, actor.id, {
-    documents: actorDocuments,
-    activeDocumentId: actorActiveDocumentId && actorDocuments.some((entry) => entry.id === actorActiveDocumentId)
-      ? actorActiveDocumentId
-      : sourceDocumentId,
-    updatedAt: now
+    const partnerDocumentId = partnerIndex >= 0
+      ? partnerDocuments[partnerIndex].id
+      : (expectedPartnerDocId || createWorkflowParticipantDocumentId(workflowId, partner.id));
+    const partnerCreatedAt = partnerIndex >= 0 && Number.isFinite(partnerDocuments[partnerIndex]?.createdAt)
+      ? Math.trunc(partnerDocuments[partnerIndex].createdAt)
+      : now;
+    const actorDocumentForPartner = hydrateDocumentImageSourcesTx(tx, actor.id, actorDocument);
+    const partnerDocument = {
+      ...actorDocumentForPartner,
+      id: partnerDocumentId,
+      workflow: partnerWorkflow,
+      sharedByUserId: actor.id,
+      sharedByEmail: normalizeEmail(actor.email).slice(0, 320),
+      sharedByName: typeof actor.name === 'string' ? actor.name.slice(0, 160) : '',
+      sharedSourceId: sourceDocumentId,
+      sharedAt: now,
+      createdAt: partnerCreatedAt,
+      updatedAt: now
+    };
+    if (actorRole === 'student') {
+      partnerDocument.correctionsBaseText = partnerDocument.text;
+    }
+
+    if (partnerIndex === -1) {
+      partnerDocuments.unshift(partnerDocument);
+    } else {
+      partnerDocuments.splice(partnerIndex, 1, partnerDocument);
+    }
+
+    const partnerActiveDocumentId = typeof partnerWorkspace?.activeDocumentId === 'string'
+      ? partnerWorkspace.activeDocumentId
+      : '';
+    writeUserWorkspaceTx(tx, partner.id, {
+      documents: partnerDocuments,
+      activeDocumentId: partnerActiveDocumentId && partnerDocuments.some((entry) => entry.id === partnerActiveDocumentId)
+        ? partnerActiveDocumentId
+        : (partnerDocuments[0]?.id || ''),
+      updatedAt: now
+    }, { trustWorkflow: true });
+
+    upsertSharedWorkflowRow(tx, {
+      workflowId,
+      studentUserId: authoritativeWorkflow.student_user_id,
+      teacherUserId: authoritativeWorkflow.teacher_user_id,
+      studentDocumentId: actorIsStudent ? sourceDocumentId : partnerDocumentId,
+      teacherDocumentId: actorIsStudent ? partnerDocumentId : sourceDocumentId,
+      status: nextStatus,
+      version: nextVersion,
+      createdAt: authoritativeWorkflow.created_at,
+      updatedAt: now
+    });
+
+    return {
+      status: nextStatus,
+      updatedAt: now,
+      actorDocument
+    };
   });
-
-  const partnerWorkspace = await readUserWorkspace(dbPath, partner.id);
-  const partnerDocuments = normalizeWorkspaceDocumentList(partnerWorkspace?.documents);
-  const partnerIndex = partnerDocuments.findIndex((entry) => entry.workflow?.id === workflow.id);
-  const partnerDocumentId = partnerIndex >= 0
-    ? partnerDocuments[partnerIndex].id
-    : createWorkflowParticipantDocumentId(workflow.id, partner.id);
-  const partnerCreatedAt = partnerIndex >= 0 && Number.isFinite(partnerDocuments[partnerIndex]?.createdAt)
-    ? Math.trunc(partnerDocuments[partnerIndex].createdAt)
-    : now;
-  const actorDocumentForPartner = await hydrateDocumentImageSources(dbPath, actor.id, actorDocument);
-  const partnerDocument = {
-    ...actorDocumentForPartner,
-    id: partnerDocumentId,
-    workflow: partnerWorkflow,
-    sharedByUserId: actor.id,
-    sharedByEmail: normalizeEmail(actor.email).slice(0, 320),
-    sharedByName: typeof actor.name === 'string' ? actor.name.slice(0, 160) : '',
-    sharedSourceId: sourceDocumentId,
-    sharedAt: now,
-    createdAt: partnerCreatedAt,
-    updatedAt: now
-  };
-  if (actorRole === 'student') {
-    partnerDocument.correctionsBaseText = partnerDocument.text;
-  }
-
-  if (partnerIndex === -1) {
-    partnerDocuments.unshift(partnerDocument);
-  } else {
-    partnerDocuments.splice(partnerIndex, 1, partnerDocument);
-  }
-
-  const partnerActiveDocumentId = typeof partnerWorkspace?.activeDocumentId === 'string'
-    ? partnerWorkspace.activeDocumentId
-    : '';
-  await writeUserWorkspace(dbPath, partner.id, {
-    documents: partnerDocuments,
-    activeDocumentId: partnerActiveDocumentId && partnerDocuments.some((entry) => entry.id === partnerActiveDocumentId)
-      ? partnerActiveDocumentId
-      : (partnerDocuments[0]?.id || ''),
-    updatedAt: now
-  });
-
-  return {
-    status: nextStatus,
-    updatedAt: now,
-    actorDocument
-  };
 }
 
 function parseSqliteJson(stdout) {
@@ -3638,25 +3861,17 @@ function parseSqliteJson(stdout) {
   }
 }
 
-async function readUserWorkspace(dbPath, userId) {
-  const sql = `
-    SELECT payload, updated_at
-    FROM user_workspaces
-    WHERE user_id = ${sqlString(userId)}
-    LIMIT 1;
-  `;
-  const stdout = await runSqlite(dbPath, sql, { json: true });
-  const rows = parseSqliteJson(stdout);
-  if (!rows.length) {
-    return null;
-  }
-  const payload = rows[0]?.payload;
-  if (typeof payload !== 'string') {
+function readUserWorkspaceTx(tx, userId) {
+  const row = tx.queryGet(
+    'SELECT payload, updated_at FROM user_workspaces WHERE user_id = ? LIMIT 1',
+    [userId]
+  );
+  if (!row || typeof row.payload !== 'string') {
     return null;
   }
   let parsed = null;
   try {
-    parsed = JSON.parse(payload);
+    parsed = JSON.parse(row.payload);
   } catch (error) {
     parsed = null;
   }
@@ -3664,11 +3879,15 @@ async function readUserWorkspace(dbPath, userId) {
   if (!normalized) {
     return null;
   }
-  const rowUpdatedAt = Number(rows[0]?.updated_at);
+  const rowUpdatedAt = Number(row.updated_at);
   if (Number.isFinite(rowUpdatedAt)) {
     normalized.updatedAt = Math.trunc(rowUpdatedAt);
   }
   return normalized;
+}
+
+async function readUserWorkspace(dbPath, userId) {
+  return readUserWorkspaceTx({ queryGet: (sql, params) => queryGet(dbPath, sql, params) }, userId);
 }
 
 function createWorkspaceImageUrl(documentId, imageId) {
@@ -3745,66 +3964,78 @@ function parseDataImageSource(src) {
   }
 }
 
+function readWorkspaceImageSourceTx(tx, userId, documentId, imageId) {
+  return tx.queryGet(
+    `SELECT name, src, width, height, added_at
+     FROM user_workspace_images
+     WHERE user_id = ? AND document_id = ? AND image_id = ?
+     LIMIT 1`,
+    [userId, documentId, imageId]
+  );
+}
+
 async function readWorkspaceImageSource(dbPath, userId, documentId, imageId) {
-  const sql = `
-    SELECT name, src, width, height, added_at
-    FROM user_workspace_images
-    WHERE user_id = ${sqlString(userId)}
-      AND document_id = ${sqlString(documentId)}
-      AND image_id = ${sqlString(imageId)}
-    LIMIT 1;
-  `;
-  const stdout = await runSqlite(dbPath, sql, { json: true });
-  const rows = parseSqliteJson(stdout);
-  return rows[0] || null;
+  return readWorkspaceImageSourceTx(
+    { queryGet: (sql, params) => queryGet(dbPath, sql, params) },
+    userId,
+    documentId,
+    imageId
+  );
 }
 
-async function upsertWorkspaceImage(dbPath, userId, documentId, image) {
+function upsertWorkspaceImageTx(tx, userId, documentId, image) {
   const now = Date.now();
-  const width = Number.isFinite(image.width) ? Math.max(1, Math.trunc(image.width)) : 'NULL';
-  const height = Number.isFinite(image.height) ? Math.max(1, Math.trunc(image.height)) : 'NULL';
+  const width = Number.isFinite(image.width) ? Math.max(1, Math.trunc(image.width)) : null;
+  const height = Number.isFinite(image.height) ? Math.max(1, Math.trunc(image.height)) : null;
   const addedAt = Number.isFinite(image.addedAt) ? Math.trunc(image.addedAt) : now;
-  const sql = `
-    INSERT INTO user_workspace_images (
-      user_id, document_id, image_id, name, src, width, height, added_at, updated_at
-    )
-    VALUES (
-      ${sqlString(userId)},
-      ${sqlString(documentId)},
-      ${sqlString(image.id)},
-      ${sqlString(image.name || '')},
-      ${sqlString(image.src)},
-      ${width},
-      ${height},
-      ${addedAt},
-      ${now}
-    )
-    ON CONFLICT(user_id, document_id, image_id) DO UPDATE SET
-      name = excluded.name,
-      src = excluded.src,
-      width = excluded.width,
-      height = excluded.height,
-      added_at = excluded.added_at,
-      updated_at = excluded.updated_at;
-  `;
-  await runSqlite(dbPath, sql);
+  tx.execute(
+    `INSERT INTO user_workspace_images (
+       user_id, document_id, image_id, name, src, width, height, added_at, updated_at
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, document_id, image_id) DO UPDATE SET
+       name = excluded.name,
+       src = excluded.src,
+       width = excluded.width,
+       height = excluded.height,
+       added_at = excluded.added_at,
+       updated_at = excluded.updated_at`,
+    [userId, documentId, image.id, image.name || '', image.src, width, height, addedAt, now]
+  );
 }
 
-async function pruneWorkspaceDocumentImages(dbPath, userId, documentId, imageIds) {
+function pruneWorkspaceDocumentImagesTx(tx, userId, documentId, imageIds) {
   const ids = Array.isArray(imageIds) ? imageIds.filter(Boolean) : [];
-  const keepClause = ids.length
-    ? `AND image_id NOT IN (${ids.map((id) => sqlString(id)).join(', ')})`
-    : '';
-  const sql = `
-    DELETE FROM user_workspace_images
-    WHERE user_id = ${sqlString(userId)}
-      AND document_id = ${sqlString(documentId)}
-      ${keepClause};
-  `;
-  await runSqlite(dbPath, sql);
+  if (!ids.length) {
+    tx.execute(
+      'DELETE FROM user_workspace_images WHERE user_id = ? AND document_id = ?',
+      [userId, documentId]
+    );
+    return;
+  }
+  const placeholders = ids.map(() => '?').join(', ');
+  tx.execute(
+    `DELETE FROM user_workspace_images
+     WHERE user_id = ? AND document_id = ? AND image_id NOT IN (${placeholders})`,
+    [userId, documentId, ...ids]
+  );
 }
 
-async function persistWorkspaceImages(dbPath, userId, workspace) {
+function pruneOrphanedWorkspaceImagesTx(tx, userId, activeDocumentIds) {
+  const ids = Array.isArray(activeDocumentIds) ? activeDocumentIds.filter(Boolean) : [];
+  if (!ids.length) {
+    tx.execute('DELETE FROM user_workspace_images WHERE user_id = ?', [userId]);
+    return;
+  }
+  const placeholders = ids.map(() => '?').join(', ');
+  tx.execute(
+    `DELETE FROM user_workspace_images
+     WHERE user_id = ? AND document_id NOT IN (${placeholders})`,
+    [userId, ...ids]
+  );
+}
+
+function persistWorkspaceImagesTx(tx, userId, workspace) {
   const documents = [];
   for (const document of workspace.documents || []) {
     const images = [];
@@ -3813,7 +4044,7 @@ async function persistWorkspaceImages(dbPath, userId, workspace) {
         continue;
       }
       if (image.src.startsWith('data:image/')) {
-        await upsertWorkspaceImage(dbPath, userId, document.id, image);
+        upsertWorkspaceImageTx(tx, userId, document.id, image);
         images.push({
           ...image,
           src: createWorkspaceImageUrl(document.id, image.id)
@@ -3822,8 +4053,8 @@ async function persistWorkspaceImages(dbPath, userId, workspace) {
         images.push(image);
       }
     }
-    await pruneWorkspaceDocumentImages(
-      dbPath,
+    pruneWorkspaceDocumentImagesTx(
+      tx,
       userId,
       document.id,
       images.map((image) => image.id)
@@ -3833,13 +4064,14 @@ async function persistWorkspaceImages(dbPath, userId, workspace) {
       images
     });
   }
+  pruneOrphanedWorkspaceImagesTx(tx, userId, documents.map((document) => document.id));
   return {
     ...workspace,
     documents
   };
 }
 
-async function hydrateDocumentImageSources(dbPath, userId, document) {
+function hydrateDocumentImageSourcesTx(tx, userId, document) {
   if (!document || !Array.isArray(document.images) || !document.images.length) {
     return document;
   }
@@ -3850,7 +4082,7 @@ async function hydrateDocumentImageSources(dbPath, userId, document) {
       images.push(image);
       continue;
     }
-    const row = await readWorkspaceImageSource(dbPath, userId, parsed.documentId, parsed.imageId);
+    const row = readWorkspaceImageSourceTx(tx, userId, parsed.documentId, parsed.imageId);
     if (!row?.src) {
       images.push(image);
       continue;
@@ -3930,28 +4162,24 @@ function parseDataAudioSource(src) {
 }
 
 async function readTutorAudioSource(dbPath, userId, sessionId, clipId) {
-  const sql = `
-    SELECT speaker, mime_type, src, duration_ms, byte_length, created_at
-    FROM user_tutor_audio
-    WHERE user_id = ${sqlString(userId)}
-      AND session_id = ${sqlString(sessionId)}
-      AND clip_id = ${sqlString(clipId)}
-    LIMIT 1;
-  `;
-  const stdout = await runSqlite(dbPath, sql, { json: true });
-  const rows = parseSqliteJson(stdout);
-  return rows[0] || null;
+  return queryGet(
+    dbPath,
+    `SELECT speaker, mime_type, src, duration_ms, byte_length, created_at
+     FROM user_tutor_audio
+     WHERE user_id = ? AND session_id = ? AND clip_id = ?
+     LIMIT 1`,
+    [userId, sessionId, clipId]
+  );
 }
 
-async function readTutorAudioMetadata(dbPath, userId) {
-  const sql = `
-    SELECT session_id, clip_id, turn_id, speaker, mime_type, duration_ms, byte_length, created_at
-    FROM user_tutor_audio
-    WHERE user_id = ${sqlString(userId)}
-    ORDER BY created_at DESC;
-  `;
-  const stdout = await runSqlite(dbPath, sql, { json: true });
-  return parseSqliteJson(stdout).map((row) => ({
+function readTutorAudioMetadataTx(tx, userId) {
+  return tx.queryAll(
+    `SELECT session_id, clip_id, turn_id, speaker, mime_type, duration_ms, byte_length, created_at
+     FROM user_tutor_audio
+     WHERE user_id = ?
+     ORDER BY created_at DESC`,
+    [userId]
+  ).map((row) => ({
     id: typeof row?.clip_id === 'string' ? row.clip_id : '',
     sessionId: typeof row?.session_id === 'string' ? row.session_id : '',
     turnId: typeof row?.turn_id === 'string' ? row.turn_id : '',
@@ -3967,57 +4195,60 @@ async function readTutorAudioMetadata(dbPath, userId) {
   }));
 }
 
-async function upsertTutorAudio(dbPath, userId, clip) {
+function upsertTutorAudioTx(tx, userId, clip) {
   const parsed = parseDataAudioSource(clip.src);
   if (!parsed) {
     return false;
   }
   const now = Date.now();
   const byteLength = parsed.bytes.length || clip.byteLength || 0;
-  const sql = `
-    INSERT INTO user_tutor_audio (
-      user_id, session_id, clip_id, turn_id, speaker, mime_type, src,
-      duration_ms, byte_length, created_at, updated_at
-    )
-    VALUES (
-      ${sqlString(userId)},
-      ${sqlString(clip.sessionId)},
-      ${sqlString(clip.id)},
-      ${sqlString(clip.turnId)},
-      ${sqlString(clip.speaker)},
-      ${sqlString(parsed.mimeType || clip.mimeType || 'audio/webm')},
-      ${sqlString(clip.src)},
-      ${Math.max(0, Math.trunc(clip.durationMs || 0))},
-      ${Math.max(0, Math.trunc(byteLength))},
-      ${Math.max(0, Math.trunc(clip.createdAt || now))},
-      ${now}
-    )
-    ON CONFLICT(user_id, session_id, clip_id) DO UPDATE SET
-      turn_id = excluded.turn_id,
-      speaker = excluded.speaker,
-      mime_type = excluded.mime_type,
-      src = excluded.src,
-      duration_ms = excluded.duration_ms,
-      byte_length = excluded.byte_length,
-      created_at = excluded.created_at,
-      updated_at = excluded.updated_at;
-  `;
-  await runSqlite(dbPath, sql);
+  tx.execute(
+    `INSERT INTO user_tutor_audio (
+       user_id, session_id, clip_id, turn_id, speaker, mime_type, src,
+       duration_ms, byte_length, created_at, updated_at
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, session_id, clip_id) DO UPDATE SET
+       turn_id = excluded.turn_id,
+       speaker = excluded.speaker,
+       mime_type = excluded.mime_type,
+       src = excluded.src,
+       duration_ms = excluded.duration_ms,
+       byte_length = excluded.byte_length,
+       created_at = excluded.created_at,
+       updated_at = excluded.updated_at`,
+    [
+      userId,
+      clip.sessionId,
+      clip.id,
+      clip.turnId,
+      clip.speaker,
+      parsed.mimeType || clip.mimeType || 'audio/webm',
+      clip.src,
+      Math.max(0, Math.trunc(clip.durationMs || 0)),
+      Math.max(0, Math.trunc(byteLength)),
+      Math.max(0, Math.trunc(clip.createdAt || now)),
+      now
+    ]
+  );
   return true;
 }
 
-async function pruneTutorAudio(dbPath, userId, clips) {
+function pruneTutorAudioTx(tx, userId, clips) {
   const normalized = normalizeTutorAudioClips(clips);
-  const keepClauses = normalized.map((clip) => {
-    return `(session_id = ${sqlString(clip.sessionId)} AND clip_id = ${sqlString(clip.id)})`;
+  if (!normalized.length) {
+    tx.execute('DELETE FROM user_tutor_audio WHERE user_id = ?', [userId]);
+    return;
+  }
+  const clauses = normalized.map(() => '(session_id = ? AND clip_id = ?)');
+  const params = [userId];
+  normalized.forEach((clip) => {
+    params.push(clip.sessionId, clip.id);
   });
-  const keepClause = keepClauses.length ? `AND NOT (${keepClauses.join(' OR ')})` : '';
-  const sql = `
-    DELETE FROM user_tutor_audio
-    WHERE user_id = ${sqlString(userId)}
-      ${keepClause};
-  `;
-  await runSqlite(dbPath, sql);
+  tx.execute(
+    `DELETE FROM user_tutor_audio WHERE user_id = ? AND NOT (${clauses.join(' OR ')})`,
+    params
+  );
 }
 
 function normalizeTutorStatePayload(body) {
@@ -4038,34 +4269,33 @@ function normalizeTutorStatePayload(body) {
 }
 
 async function readUserTutorState(dbPath, userId) {
-  const sql = `
-    SELECT payload, profile, updated_at
-    FROM user_tutor_sessions
-    WHERE user_id = ${sqlString(userId)}
-    LIMIT 1;
-  `;
-  const stdout = await runSqlite(dbPath, sql, { json: true });
-  const rows = parseSqliteJson(stdout);
+  const row = queryGet(
+    dbPath,
+    'SELECT payload, profile, updated_at FROM user_tutor_sessions WHERE user_id = ? LIMIT 1',
+    [userId]
+  );
   let sessions = [];
   let profile = normalizeTutorProfile({});
   let updatedAt = Date.now();
-  if (rows.length) {
+  if (row) {
     try {
-      sessions = normalizeTutorSessions(JSON.parse(rows[0]?.payload || '[]'));
+      sessions = normalizeTutorSessions(JSON.parse(row.payload || '[]'));
     } catch (error) {
       sessions = [];
     }
     try {
-      profile = normalizeTutorProfile(JSON.parse(rows[0]?.profile || '{}'));
+      profile = normalizeTutorProfile(JSON.parse(row.profile || '{}'));
     } catch (error) {
       profile = normalizeTutorProfile({});
     }
-    const rowUpdatedAt = Number(rows[0]?.updated_at);
+    const rowUpdatedAt = Number(row.updated_at);
     if (Number.isFinite(rowUpdatedAt)) {
       updatedAt = Math.trunc(rowUpdatedAt);
     }
   }
-  const audioClips = normalizeTutorAudioClips(await readTutorAudioMetadata(dbPath, userId));
+  const audioClips = normalizeTutorAudioClips(
+    readTutorAudioMetadataTx({ queryAll: (sql, params) => queryAll(dbPath, sql, params) }, userId)
+  );
   const pruned = pruneTutorStorage(sessions, audioClips, {
     maxAudioBytes: TUTOR_AUDIO_MAX_BYTES
   });
@@ -4083,64 +4313,72 @@ async function writeUserTutorState(dbPath, userId, payload) {
     throw new Error('Invalid tutor payload');
   }
   const now = Date.now();
-  const existingAudio = await readTutorAudioMetadata(dbPath, userId);
-  const existingByKey = new Map(existingAudio.map((clip) => [`${clip.sessionId}:${clip.id}`, clip]));
-  const mergedAudio = normalized.audioClips.map((clip) => {
-    if (clip.src.startsWith(TUTOR_AUDIO_PATH_PREFIX)) {
-      return {
-        ...(existingByKey.get(`${clip.sessionId}:${clip.id}`) || clip),
-        ...clip
-      };
-    }
-    return clip;
-  });
-  const pruned = pruneTutorStorage(normalized.sessions, mergedAudio, {
-    maxAudioBytes: TUTOR_AUDIO_MAX_BYTES
-  });
+  return transaction(dbPath, (tx) => {
+    const existingAudio = readTutorAudioMetadataTx(tx, userId);
+    const existingByKey = new Map(existingAudio.map((clip) => [`${clip.sessionId}:${clip.id}`, clip]));
+    const mergedAudio = normalized.audioClips.map((clip) => {
+      if (clip.src.startsWith(TUTOR_AUDIO_PATH_PREFIX)) {
+        return {
+          ...(existingByKey.get(`${clip.sessionId}:${clip.id}`) || clip),
+          ...clip
+        };
+      }
+      return clip;
+    });
+    const pruned = pruneTutorStorage(normalized.sessions, mergedAudio, {
+      maxAudioBytes: TUTOR_AUDIO_MAX_BYTES
+    });
 
-  for (const clip of pruned.audioClips) {
-    if (clip.src.startsWith('data:audio/')) {
-      await upsertTutorAudio(dbPath, userId, clip);
+    for (const clip of pruned.audioClips) {
+      if (clip.src.startsWith('data:audio/')) {
+        upsertTutorAudioTx(tx, userId, clip);
+      }
     }
-  }
-  await pruneTutorAudio(dbPath, userId, pruned.audioClips);
+    pruneTutorAudioTx(tx, userId, pruned.audioClips);
 
-  const sql = `
-    INSERT INTO user_tutor_sessions (user_id, payload, profile, created_at, updated_at)
-    VALUES (
-      ${sqlString(userId)},
-      ${sqlString(JSON.stringify(pruned.sessions))},
-      ${sqlString(JSON.stringify(normalized.profile))},
-      ${now},
-      ${now}
-    )
-    ON CONFLICT(user_id) DO UPDATE SET
-      payload = excluded.payload,
-      profile = excluded.profile,
-      updated_at = excluded.updated_at;
-  `;
-  await runSqlite(dbPath, sql);
-  return {
-    sessions: pruned.sessions,
-    profile: normalized.profile,
-    audioClips: pruned.audioClips.map((clip) => ({
-      ...clip,
-      src: createTutorAudioUrl(clip.sessionId, clip.id)
-    })),
-    updatedAt: now
-  };
+    tx.execute(
+      `INSERT INTO user_tutor_sessions (user_id, payload, profile, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         payload = excluded.payload,
+         profile = excluded.profile,
+         updated_at = excluded.updated_at`,
+      [userId, JSON.stringify(pruned.sessions), JSON.stringify(normalized.profile), now, now]
+    );
+    return {
+      sessions: pruned.sessions,
+      profile: normalized.profile,
+      audioClips: pruned.audioClips.map((clip) => ({
+        ...clip,
+        src: createTutorAudioUrl(clip.sessionId, clip.id)
+      })),
+      updatedAt: now
+    };
+  });
 }
 
 async function deleteUserTutorState(dbPath, userId) {
-  const sql = `
-    DELETE FROM user_tutor_audio WHERE user_id = ${sqlString(userId)};
-    DELETE FROM user_tutor_sessions WHERE user_id = ${sqlString(userId)};
-  `;
-  await runSqlite(dbPath, sql);
+  transaction(dbPath, (tx) => {
+    tx.execute('DELETE FROM user_tutor_audio WHERE user_id = ?', [userId]);
+    tx.execute('DELETE FROM user_tutor_sessions WHERE user_id = ?', [userId]);
+  });
   return { updatedAt: Date.now() };
 }
 
-async function writeUserWorkspace(dbPath, userId, workspace) {
+function sanitizeClientWorkflows(existingDocuments, incomingDocuments) {
+  const existingById = new Map(
+    normalizeWorkspaceDocumentList(existingDocuments).map((doc) => [doc.id, doc])
+  );
+  return incomingDocuments.map((doc) => {
+    const existing = existingById.get(doc.id);
+    return {
+      ...doc,
+      workflow: existing?.workflow ? normalizeDocumentWorkflow(existing.workflow) : null
+    };
+  });
+}
+
+function writeUserWorkspaceTx(tx, userId, workspace, { trustWorkflow = false } = {}) {
   const normalized = normalizeWorkspacePayload(workspace);
   if (!normalized) {
     throw new Error('Invalid workspace payload');
@@ -4149,25 +4387,31 @@ async function writeUserWorkspace(dbPath, userId, workspace) {
   const updatedAt = Number.isFinite(normalized.updatedAt)
     ? Math.trunc(normalized.updatedAt)
     : now;
-  const storedWorkspace = await persistWorkspaceImages(dbPath, userId, normalized);
+  const existingWorkspace = trustWorkflow ? null : readUserWorkspaceTx(tx, userId);
+  const securedWorkspace = trustWorkflow
+    ? normalized
+    : {
+        ...normalized,
+        documents: sanitizeClientWorkflows(existingWorkspace?.documents, normalized.documents)
+      };
+  const storedWorkspace = persistWorkspaceImagesTx(tx, userId, securedWorkspace);
   const payload = JSON.stringify({
     ...storedWorkspace,
     updatedAt
   });
-  const sql = `
-    INSERT INTO user_workspaces (user_id, payload, created_at, updated_at)
-    VALUES (
-      ${sqlString(userId)},
-      ${sqlString(payload)},
-      ${now},
-      ${updatedAt}
-    )
-    ON CONFLICT(user_id) DO UPDATE SET
-      payload = excluded.payload,
-      updated_at = excluded.updated_at;
-  `;
-  await runSqlite(dbPath, sql);
+  tx.execute(
+    `INSERT INTO user_workspaces (user_id, payload, created_at, updated_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       payload = excluded.payload,
+       updated_at = excluded.updated_at`,
+    [userId, payload, now, updatedAt]
+  );
   return { updatedAt };
+}
+
+async function writeUserWorkspace(dbPath, userId, workspace) {
+  return transaction(dbPath, (tx) => writeUserWorkspaceTx(tx, userId, workspace, { trustWorkflow: false }));
 }
 
 async function writeUserDocument(dbPath, userId, document, activeDocumentId = '') {
@@ -4176,31 +4420,35 @@ async function writeUserDocument(dbPath, userId, document, activeDocumentId = ''
     throw new Error('Invalid document payload');
   }
   const now = Date.now();
-  const workspace = await readUserWorkspace(dbPath, userId);
-  const documents = normalizeWorkspaceDocumentList(workspace?.documents);
-  const index = documents.findIndex((entry) => entry.id === normalizedDocument.id);
-  if (index === -1) {
-    documents.unshift(normalizedDocument);
-  } else {
-    const createdAt = Number.isFinite(documents[index]?.createdAt)
-      ? Math.trunc(documents[index].createdAt)
-      : normalizedDocument.createdAt;
-    documents.splice(index, 1, {
-      ...normalizedDocument,
-      createdAt
-    });
-  }
-  const requestedActiveId = typeof activeDocumentId === 'string' ? activeDocumentId.trim() : '';
-  const currentActiveId = typeof workspace?.activeDocumentId === 'string' ? workspace.activeDocumentId : '';
-  const nextActiveDocumentId = requestedActiveId && documents.some((entry) => entry.id === requestedActiveId)
-    ? requestedActiveId
-    : (currentActiveId && documents.some((entry) => entry.id === currentActiveId)
-      ? currentActiveId
-      : normalizedDocument.id);
-  return await writeUserWorkspace(dbPath, userId, {
-    documents,
-    activeDocumentId: nextActiveDocumentId,
-    updatedAt: now
+  return transaction(dbPath, (tx) => {
+    const workspace = readUserWorkspaceTx(tx, userId);
+    const documents = normalizeWorkspaceDocumentList(workspace?.documents);
+    const index = documents.findIndex((entry) => entry.id === normalizedDocument.id);
+    if (index === -1) {
+      documents.unshift({ ...normalizedDocument, workflow: null });
+    } else {
+      const existing = documents[index];
+      const createdAt = Number.isFinite(existing?.createdAt)
+        ? Math.trunc(existing.createdAt)
+        : normalizedDocument.createdAt;
+      documents.splice(index, 1, {
+        ...normalizedDocument,
+        workflow: existing?.workflow ? normalizeDocumentWorkflow(existing.workflow) : null,
+        createdAt
+      });
+    }
+    const requestedActiveId = typeof activeDocumentId === 'string' ? activeDocumentId.trim() : '';
+    const currentActiveId = typeof workspace?.activeDocumentId === 'string' ? workspace.activeDocumentId : '';
+    const nextActiveDocumentId = requestedActiveId && documents.some((entry) => entry.id === requestedActiveId)
+      ? requestedActiveId
+      : (currentActiveId && documents.some((entry) => entry.id === currentActiveId)
+        ? currentActiveId
+        : normalizedDocument.id);
+    return writeUserWorkspaceTx(tx, userId, {
+      documents,
+      activeDocumentId: nextActiveDocumentId,
+      updatedAt: now
+    }, { trustWorkflow: true });
   });
 }
 
@@ -4210,18 +4458,20 @@ async function deleteUserDocument(dbPath, userId, documentId) {
     throw new Error('Missing document id');
   }
   const now = Date.now();
-  const workspace = await readUserWorkspace(dbPath, userId);
-  const documents = normalizeWorkspaceDocumentList(workspace?.documents)
-    .filter((entry) => entry.id !== normalizedDocumentId);
-  await pruneWorkspaceDocumentImages(dbPath, userId, normalizedDocumentId, []);
-  const currentActiveId = typeof workspace?.activeDocumentId === 'string' ? workspace.activeDocumentId : '';
-  const activeDocumentId = currentActiveId && documents.some((entry) => entry.id === currentActiveId)
-    ? currentActiveId
-    : (documents[0]?.id || '');
-  return await writeUserWorkspace(dbPath, userId, {
-    documents,
-    activeDocumentId,
-    updatedAt: now
+  return transaction(dbPath, (tx) => {
+    const workspace = readUserWorkspaceTx(tx, userId);
+    const documents = normalizeWorkspaceDocumentList(workspace?.documents)
+      .filter((entry) => entry.id !== normalizedDocumentId);
+    pruneWorkspaceDocumentImagesTx(tx, userId, normalizedDocumentId, []);
+    const currentActiveId = typeof workspace?.activeDocumentId === 'string' ? workspace.activeDocumentId : '';
+    const activeDocumentId = currentActiveId && documents.some((entry) => entry.id === currentActiveId)
+      ? currentActiveId
+      : (documents[0]?.id || '');
+    return writeUserWorkspaceTx(tx, userId, {
+      documents,
+      activeDocumentId,
+      updatedAt: now
+    }, { trustWorkflow: true });
   });
 }
 
@@ -4294,52 +4544,66 @@ function isSameVocabEntry(entry, target) {
   return true;
 }
 
-async function deleteVocabEntries(dbPath, targets) {
-  const items = await readVocabState(dbPath);
-  if (!targets.length || !items.length) {
-    return { items, removed: 0 };
+function readVocabStateTx(tx, userId = 'local') {
+  const owner = String(userId || 'local');
+  let row = tx.queryGet(
+    'SELECT payload FROM user_vocab_state WHERE user_id = ? LIMIT 1',
+    [owner]
+  );
+  if (!row && owner === 'local') {
+    row = tx.queryGet('SELECT payload FROM vocab_state WHERE id = 1 LIMIT 1');
   }
-  let next = items;
-  targets.forEach((target) => {
-    next = next.filter((entry) => !isSameVocabEntry(entry, target));
-  });
-  const removed = items.length - next.length;
-  if (removed) {
-    await writeVocabState(dbPath, next);
-  }
-  return { items: next, removed };
-}
-
-async function readVocabState(dbPath) {
-  const sql = 'SELECT payload FROM vocab_state WHERE id = 1;';
-  const stdout = await runSqlite(dbPath, sql, { json: true });
-  if (!stdout.trim()) {
+  if (!row || typeof row.payload !== 'string') {
     return [];
   }
   try {
-    const rows = JSON.parse(stdout);
-    const payload = rows?.[0]?.payload;
-    if (typeof payload !== 'string') {
-      return [];
-    }
-    const parsed = JSON.parse(payload);
+    const parsed = JSON.parse(row.payload);
     return normalizeVocabList(parsed, { defaultAddedAt: 0 });
   } catch (error) {
     return [];
   }
 }
 
-async function writeVocabState(dbPath, items) {
+function writeVocabStateTx(tx, userId = 'local', items = []) {
+  const owner = String(userId || 'local');
   const payload = JSON.stringify(items);
   const updatedAt = Date.now();
-  const sql = `
-    INSERT INTO vocab_state (id, payload, updated_at)
-    VALUES (1, ${sqlString(payload)}, ${updatedAt})
-    ON CONFLICT(id) DO UPDATE SET
-      payload = excluded.payload,
-      updated_at = excluded.updated_at;
-  `;
-  await runSqlite(dbPath, sql);
+  tx.execute(
+    `INSERT INTO user_vocab_state (user_id, payload, updated_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       payload = excluded.payload,
+       updated_at = excluded.updated_at`,
+    [owner, payload, updatedAt]
+  );
+}
+
+async function deleteVocabEntries(dbPath, userId, targets) {
+  return transaction(dbPath, (tx) => {
+    const items = readVocabStateTx(tx, userId);
+    if (!targets.length || !items.length) {
+      return { items, removed: 0 };
+    }
+    let next = items;
+    targets.forEach((target) => {
+      next = next.filter((entry) => !isSameVocabEntry(entry, target));
+    });
+    const removed = items.length - next.length;
+    if (removed) {
+      writeVocabStateTx(tx, userId, next);
+    }
+    return { items: next, removed };
+  });
+}
+
+async function readVocabState(dbPath, userId = 'local') {
+  return readVocabStateTx({ queryGet: (sql, params) => queryGet(dbPath, sql, params) }, userId);
+}
+
+async function writeVocabState(dbPath, userId = 'local', items = []) {
+  transaction(dbPath, (tx) => {
+    writeVocabStateTx(tx, userId, items);
+  });
 }
 
 async function loadLocalDictionary() {

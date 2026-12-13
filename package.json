@@ -13,7 +13,7 @@
     "test:avatar:calibration": "node scripts/tutor-avatar-calibration.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.13"
   },
   "dependencies": {
     "@radix-ui/react-icons": "^1.3.2",
