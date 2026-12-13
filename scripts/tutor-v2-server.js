@@ -75,12 +75,22 @@ const SIDEBAND_RETRY_DELAYS_MS = [400, 800, 1600, 3200];
 
 export function isTutorSameOriginRequest(req) {
   if (req.headers?.['sec-fetch-site'] === 'cross-site') return false;
-  if (!req.headers?.origin) return true;
-  try {
-    return new URL(req.headers.origin).host === req.headers.host;
-  } catch {
-    return false;
+  const host = req.headers?.host;
+  if (req.headers?.origin) {
+    try {
+      return new URL(req.headers.origin).host === host;
+    } catch {
+      return false;
+    }
   }
+  if (req.headers?.referer && host) {
+    try {
+      return new URL(req.headers.referer).host === host;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function cleanString(value, maxLength = 1000) {
@@ -1336,6 +1346,7 @@ export function createTutorV2Service({
       },
       body: JSON.stringify({
         model: reasoningModel,
+        store: false,
         reasoning: { effort: 'low' },
         max_output_tokens: maxOutputTokens,
         instructions,
@@ -2161,6 +2172,7 @@ export function createTutorV2Service({
     })));
     const response = await fetchImpl('https://api.openai.com/v1/realtime/calls', {
       method: 'POST',
+      signal: AbortSignal.timeout(20000),
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'OpenAI-Safety-Identifier': safetyIdentifier
@@ -3368,6 +3380,7 @@ export function createTutorV2Service({
     const endpoint = `https://${azureSpeechRegion}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=ja-JP&format=detailed`;
     const response = await fetchImpl(endpoint, {
       method: 'POST',
+      signal: AbortSignal.timeout(15000),
       headers: {
         'Ocp-Apim-Subscription-Key': azureSpeechKey,
         'Content-Type': mimeType,

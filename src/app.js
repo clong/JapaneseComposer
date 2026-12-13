@@ -107,6 +107,16 @@ const STORAGE_KEYS = {
   sidebarWidth: 'jc_sidebar_width',
   theme: 'jc_theme'
 };
+const ACCOUNT_SCOPED_STORAGE_KEYS = new Set([
+  STORAGE_KEYS.entry,
+  STORAGE_KEYS.vocab,
+  STORAGE_KEYS.questions,
+  STORAGE_KEYS.documents,
+  STORAGE_KEYS.activeDocument,
+  STORAGE_KEYS.deletedDocuments,
+  STORAGE_KEYS.tutorSessions,
+  STORAGE_KEYS.tutorProfile
+]);
 const MAX_IMAGES_PER_DOCUMENT = 8;
 const MAX_DOCUMENT_IMAGE_SOURCE_LENGTH = 500000;
 const TUTOR_INDEXED_DB_NAME = 'jc_tutor_audio';
@@ -398,6 +408,7 @@ const i18n = {
     authSyncing: 'Account sync: Syncing…',
     authSynced: 'Account sync',
     authSyncError: 'Account sync failed.',
+    authSignOutSaveError: 'Changes could not be saved. You’re still signed in. Select Sign out to retry.',
     authGateEyebrow: 'Private workspace',
     authGateTitle: 'Sign in with Google to continue',
     authGateMessage: 'Only approved Google accounts can access this application.',
@@ -683,6 +694,7 @@ const i18n = {
     authSyncing: 'アカウント同期中…',
     authSynced: 'アカウント同期',
     authSyncError: 'アカウント同期に失敗しました。',
+    authSignOutSaveError: '変更を保存できなかったため、ログアウトしていません。「ログアウト」を選んで再試行してください。',
     authGateEyebrow: '限定ワークスペース',
     authGateTitle: '続行するにはGoogleでログインしてください',
     authGateMessage: '許可されたGoogleアカウントのみこのアプリを利用できます。',
@@ -859,6 +871,7 @@ const authState = {
   required: false,
   loading: true,
   authenticated: false,
+  signingOut: false,
   user: null,
   syncing: false,
   syncError: '',
@@ -968,8 +981,9 @@ let pendingCorrectionResetOnInput = false;
 let vocabSaveQueue = Promise.resolve();
 let editingVocabIndex = null;
 let workspaceSyncTimer = null;
-let workspaceSyncPending = null;
-let workspaceSyncInFlight = false;
+// Coalesce successive edits to the same document without dropping edits to other documents.
+const workspaceSyncPending = new Map();
+let workspaceSyncInFlight = null;
 let workspaceRefreshTimer = null;
 let workspaceRefreshInFlight = false;
 let workspaceHydrating = false;
@@ -2236,9 +2250,23 @@ function getLineTokens(line) {
   return applyReadingOverrides(segments);
 }
 
+function getActiveStorageScope() {
+  return authState.authenticated && authState.user?.id
+    ? String(authState.user.id).trim()
+    : 'guest';
+}
+
+function getScopedStorageKey(key) {
+  if (!ACCOUNT_SCOPED_STORAGE_KEYS.has(key)) {
+    return key;
+  }
+  const scope = getActiveStorageScope();
+  return scope === 'guest' ? key : `${key}:${scope}`;
+}
+
 function safeStorageGet(key) {
   try {
-    return localStorage.getItem(key);
+    return localStorage.getItem(getScopedStorageKey(key));
   } catch (error) {
     return null;
   }
@@ -2246,7 +2274,21 @@ function safeStorageGet(key) {
 
 function safeStorageSet(key, value) {
   try {
-    localStorage.setItem(key, value);
+    localStorage.setItem(getScopedStorageKey(key), value);
+  } catch (error) {
+    // Ignore storage errors.
+  }
+}
+
+function clearAccountScopedStorageForActiveUser() {
+  const scope = getActiveStorageScope();
+  if (scope === 'guest') {
+    return;
+  }
+  try {
+    ACCOUNT_SCOPED_STORAGE_KEYS.forEach((baseKey) => {
+      localStorage.removeItem(`${baseKey}:${scope}`);
+    });
   } catch (error) {
     // Ignore storage errors.
   }
@@ -3003,10 +3045,11 @@ function getMergedWorkspaceStateFromRemote(remoteWorkspace) {
 }
 
 async function refreshWorkspaceFromServer() {
-  if (!authState.authenticated || workspaceHydrating) {
+  if (!authState.authenticated || authState.signingOut || workspaceHydrating) {
     return null;
   }
   const remoteWorkspace = await requestWorkspace();
+  if (authState.signingOut || workspaceSyncPending.size) return null;
   const merged = getMergedWorkspaceStateFromRemote(remoteWorkspace || {});
   if (merged.mergedSnapshot && merged.mergedSnapshot !== merged.localSnapshot) {
     applyWorkspaceState(merged.mergedWorkspace);
@@ -3031,7 +3074,7 @@ function requestWorkspaceRefreshFromActivity() {
     || workspaceHydrating
     || workspaceRefreshInFlight
     || workspaceSyncInFlight
-    || workspaceSyncPending
+    || workspaceSyncPending.size
   ) {
     return;
   }
@@ -3056,7 +3099,7 @@ function runWorkspaceRefreshLoop() {
         workspaceHydrating
         || workspaceRefreshInFlight
         || workspaceSyncInFlight
-        || workspaceSyncPending
+        || workspaceSyncPending.size
         || !authState.authenticated
       ) {
         if (authState.authenticated) {
@@ -3084,8 +3127,7 @@ function clearWorkspaceSyncQueue() {
     clearTimeout(workspaceSyncTimer);
     workspaceSyncTimer = null;
   }
-  workspaceSyncPending = null;
-  workspaceSyncInFlight = false;
+  workspaceSyncPending.clear();
 }
 
 function consumeAuthResultFromUrl() {
@@ -3186,7 +3228,7 @@ function renderAuthGate() {
 }
 
 function syncAppAccessLock() {
-  const isLocked = authState.required && !authState.authenticated;
+  const isLocked = authState.signingOut || (authState.required && !authState.authenticated);
   const isTeacherWorkflow = isTeacherWorkflowWorkflow(state.workflow);
   if (composePage) {
     composePage.toggleAttribute('inert', isLocked);
@@ -3222,7 +3264,7 @@ function renderAuthControls() {
   if (authLogout) {
     setElementText(authLogout, copy.authSignOut);
     authLogout.hidden = !authState.authenticated;
-    authLogout.disabled = authState.loading;
+    authLogout.disabled = authState.loading || authState.signingOut;
   }
   if (authUser) {
     const isVisible = authState.authenticated && Boolean(authState.user);
@@ -3269,69 +3311,68 @@ function renderAuthControls() {
   syncAppAccessLock();
 }
 
-function scheduleWorkspaceSync({ immediate = false, full = false } = {}) {
+function scheduleWorkspaceSync({ immediate = false, full = false, deleteId = '' } = {}) {
   if (!authState.authenticated || workspaceHydrating) {
     return;
   }
-  const type = full || workspaceSyncPending?.type === 'workspace' ? 'workspace' : 'document';
-  const payload = type === 'workspace' ? buildWorkspacePayload() : buildWorkspaceDocumentPayload();
-  if (!payload) {
-    return;
-  }
-  workspaceSyncPending = {
-    type,
-    payload
-  };
-  if (immediate) {
-    if (workspaceSyncTimer) {
-      clearTimeout(workspaceSyncTimer);
-      workspaceSyncTimer = null;
+  if (deleteId) {
+    workspaceSyncPending.set(deleteId, { type: 'delete', payload: deleteId });
+  } else if (full) {
+    // A complete snapshot includes all local edits. Keep explicit deletes for image cleanup.
+    for (const [key, write] of workspaceSyncPending) {
+      if (write.type !== 'delete') workspaceSyncPending.delete(key);
     }
-    void flushWorkspaceSync();
-    return;
+    workspaceSyncPending.set(null, { type: 'workspace', payload: buildWorkspacePayload() });
+  } else {
+    const payload = buildWorkspaceDocumentPayload();
+    if (!payload) return;
+    workspaceSyncPending.set(payload.document.id, { type: 'document', payload });
   }
-  if (workspaceSyncTimer) {
-    return;
-  }
-  workspaceSyncTimer = setTimeout(() => {
-    workspaceSyncTimer = null;
+  if (immediate) {
     void flushWorkspaceSync();
-  }, WORKSPACE_SYNC_DELAY_MS);
+  } else if (!workspaceSyncTimer && !workspaceSyncInFlight) {
+    workspaceSyncTimer = setTimeout(flushWorkspaceSync, WORKSPACE_SYNC_DELAY_MS);
+  }
 }
 
-async function flushWorkspaceSync() {
-  if (workspaceSyncInFlight || !workspaceSyncPending || !authState.authenticated) {
-    return;
-  }
-  const pending = workspaceSyncPending;
-  workspaceSyncPending = null;
-  workspaceSyncInFlight = true;
+function flushWorkspaceSync() {
+  clearTimeout(workspaceSyncTimer);
+  workspaceSyncTimer = null;
+  if (workspaceSyncInFlight) return workspaceSyncInFlight;
+  if (!workspaceSyncPending.size) return true;
+  workspaceSyncInFlight = drainWorkspaceSync();
+  return workspaceSyncInFlight;
+}
+
+async function drainWorkspaceSync() {
   authState.syncing = true;
   authState.syncError = '';
   renderAuthControls();
   try {
-    const result = pending.type === 'workspace'
-      ? await requestWorkspaceUpdate(pending.payload)
-      : await requestWorkspaceDocumentUpdate(pending.payload);
-    if (pending.type === 'workspace') {
-      clearWorkspaceDocumentDeletionMarkers(result?.workspace || null);
+    while (workspaceSyncPending.size) {
+      const [key, write] = workspaceSyncPending.entries().next().value;
+      let result;
+      if (write.type === 'workspace') {
+        result = await requestWorkspaceUpdate(write.payload);
+        clearWorkspaceDocumentDeletionMarkers(result?.workspace || null);
+      } else if (write.type === 'delete') {
+        result = await requestWorkspaceDocumentDelete(write.payload);
+      } else {
+        result = await requestWorkspaceDocumentUpdate(write.payload);
+      }
+      // A newer edit may have replaced this payload while the request was in flight.
+      if (workspaceSyncPending.get(key) === write) workspaceSyncPending.delete(key);
+      authState.lastSyncedAt = new Date(Number.isFinite(result?.updatedAt) ? result.updatedAt : Date.now());
     }
-    const updatedAt = Number.isFinite(result?.updatedAt) ? Math.trunc(result.updatedAt) : Date.now();
-    authState.lastSyncedAt = new Date(updatedAt);
-    authState.syncError = '';
+    return true;
   } catch (error) {
+    // Leave the failed write queued for the next edit or explicit sign-out retry.
     authState.syncError = error?.message || i18n[state.language].authSyncError;
+    return false;
   } finally {
     authState.syncing = false;
-    workspaceSyncInFlight = false;
+    workspaceSyncInFlight = null;
     renderAuthControls();
-    if (workspaceSyncPending) {
-      if (workspaceSyncTimer) {
-        clearTimeout(workspaceSyncTimer);
-        workspaceSyncTimer = null;
-      }
-      void flushWorkspaceSync();
-    }
   }
 }
 
@@ -3411,7 +3452,9 @@ async function requestWorkspaceDocumentDelete(documentId) {
 async function requestAuthLogout() {
   const response = await fetch(AUTH_LOGOUT_ENDPOINT, {
     method: 'POST',
-    credentials: 'include'
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}'
   });
   const data = await safeParseJson(response);
   if (!response.ok) {
@@ -3462,13 +3505,26 @@ async function hydrateAuthAndWorkspace() {
     return true;
   }
 
-  ensureLocalStateLoaded();
+  const hasScopedLocalWorkspace = Boolean(safeStorageGet(STORAGE_KEYS.documents));
+  if (hasScopedLocalWorkspace) {
+    ensureLocalStateLoaded();
+  }
 
   try {
     const remoteWorkspace = await requestWorkspace();
-    const merged = getMergedWorkspaceStateFromRemote(remoteWorkspace || {});
-    if (merged.mergedSnapshot && merged.mergedSnapshot !== merged.localSnapshot) {
-      applyWorkspaceState(merged.mergedWorkspace);
+    const remoteDocuments = normalizeDocumentEntries(remoteWorkspace?.documents);
+    if (!hasScopedLocalWorkspace && remoteDocuments.length) {
+      applyWorkspaceState(remoteWorkspace);
+      localStateLoaded = true;
+    } else {
+      ensureLocalStateLoaded();
+      const merged = getMergedWorkspaceStateFromRemote(remoteWorkspace || {});
+      if (merged.mergedSnapshot && merged.mergedSnapshot !== merged.localSnapshot) {
+        applyWorkspaceState(merged.mergedWorkspace);
+      }
+      if (!merged.remoteDocuments.length || (merged.mergedSnapshot && merged.mergedSnapshot !== merged.remoteSnapshot)) {
+        scheduleWorkspaceSync({ immediate: true, full: true });
+      }
     }
 
     const remoteUpdatedAt = Number.isFinite(remoteWorkspace?.updatedAt)
@@ -3478,11 +3534,8 @@ async function hydrateAuthAndWorkspace() {
     authState.syncError = '';
     renderAuthControls();
     runWorkspaceRefreshLoop();
-
-    if (!merged.remoteDocuments.length || (merged.mergedSnapshot && merged.mergedSnapshot !== merged.remoteSnapshot)) {
-      scheduleWorkspaceSync({ immediate: true, full: true });
-    }
   } catch (error) {
+    ensureLocalStateLoaded();
     authState.syncError = error?.message || i18n[state.language].authSyncError;
     renderAuthControls();
   }
@@ -4330,7 +4383,7 @@ async function clearTutorLogs() {
   }
   safeStorageSet(STORAGE_KEYS.tutorSessions, JSON.stringify({ sessions: [], audioClips: [] }));
   safeStorageSet(STORAGE_KEYS.tutorProfile, JSON.stringify(tutorState.profile));
-  await clearTutorAudioDb();
+  if (!authState.authenticated) await clearTutorAudioDb();
   renderTutor();
 }
 
@@ -4459,17 +4512,7 @@ function deleteDocumentById(targetDocumentId = state.documentId) {
   }
   saveDocumentsToStorage({ syncServer: false });
   if (authState.authenticated) {
-    void requestWorkspaceDocumentDelete(targetDocumentId)
-      .then((result) => {
-        const updatedAt = Number.isFinite(result?.updatedAt) ? Math.trunc(result.updatedAt) : Date.now();
-        authState.lastSyncedAt = new Date(updatedAt);
-        authState.syncError = '';
-        renderAuthControls();
-      })
-      .catch((error) => {
-        authState.syncError = error?.message || i18n[state.language].authSyncError;
-        renderAuthControls();
-      });
+    scheduleWorkspaceSync({ immediate: true, deleteId: targetDocumentId });
   }
   if (!isActive) {
     renderDocumentList();
@@ -7794,7 +7837,6 @@ function mergeDocumentFromServer(documentPayload) {
   }
   saveDocumentsToStorage({ syncServer: false });
   if (authState.authenticated) {
-    clearWorkspaceSyncQueue();
     scheduleWorkspaceSync({ immediate: true, full: true });
   }
   renderDocumentList();
@@ -11084,29 +11126,23 @@ function bindEvents() {
   });
 
   authLogout?.addEventListener('click', async () => {
-    if (!authState.authenticated) {
-      return;
-    }
-    authLogout.disabled = true;
+    if (!authState.authenticated || authState.signingOut) return;
+    authState.signingOut = true;
+    renderAuthControls();
     try {
+      if (!await flushWorkspaceSync()) throw new Error(i18n[state.language].authSignOutSaveError);
       await requestAuthLogout();
-      if (authState.required) {
-        window.location.assign('/');
-        return;
-      }
-      authState.authenticated = false;
-      authState.user = null;
-      authState.syncing = false;
-      authState.syncError = '';
-      authState.lastSyncedAt = null;
-      clearWorkspaceSyncQueue();
-      stopWorkspaceRefreshLoop();
     } catch (error) {
       authState.syncError = error?.message || i18n[state.language].authSyncError;
-    } finally {
-      authLogout.disabled = false;
+      authState.signingOut = false;
       renderAuthControls();
+      return;
     }
+    stopWorkspaceRefreshLoop();
+    // Keep late asynchronous edits for the next sign-in. IndexedDB audio belongs to guests.
+    if (!workspaceSyncPending.size) clearAccountScopedStorageForActiveUser();
+    if (authState.required) window.location.assign('/');
+    else window.location.reload();
   });
 
   composerInput.addEventListener('beforeinput', (event) => {
