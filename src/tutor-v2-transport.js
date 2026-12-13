@@ -1,7 +1,10 @@
 import { connectTutorV2Sdp } from './tutor-v2-api.js';
 import { isTutorLiveModel } from './tutor-live.js';
 
-function waitForIceGathering(peerConnection, timeoutMs = 10000) {
+function waitForIceGathering(peerConnection, { timeoutMs = 10000, signal } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+  }
   if (peerConnection.iceGatheringState === 'complete') {
     return Promise.resolve();
   }
@@ -12,14 +15,19 @@ function waitForIceGathering(peerConnection, timeoutMs = 10000) {
       settled = true;
       clearTimeout(timer);
       peerConnection.removeEventListener('icegatheringstatechange', handleChange);
+      signal?.removeEventListener('abort', handleAbort);
       if (error) reject(error);
       else resolve();
     };
     const handleChange = () => {
       if (peerConnection.iceGatheringState === 'complete') finish();
     };
+    const handleAbort = () => {
+      finish(new DOMException('The operation was aborted.', 'AbortError'));
+    };
     const timer = setTimeout(() => finish(new Error('Timed out gathering microphone connection candidates.')), timeoutMs);
     peerConnection.addEventListener('icegatheringstatechange', handleChange);
+    signal?.addEventListener('abort', handleAbort, { once: true });
   });
 }
 
@@ -39,6 +47,7 @@ export async function connectTutorV2WebRtc({
 } = {}) {
   if (!sessionId) throw new Error('Missing tutor session id');
   if (!mediaDevices?.getUserMedia) throw new Error('Microphone access is unavailable.');
+  if (signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
 
   const micStream = await mediaDevices.getUserMedia({
     audio: {
@@ -47,14 +56,24 @@ export async function connectTutorV2WebRtc({
       autoGainControl: true
     }
   });
+  if (signal?.aborted) {
+    micStream.getTracks().forEach((track) => track.stop());
+    throw new DOMException('The operation was aborted.', 'AbortError');
+  }
   const peerConnection = new PeerConnection();
   const dataChannel = peerConnection.createDataChannel('oai-events');
   let resolveStarted;
   let rejectStarted;
   let startupTimer;
+  let closingDuringSetup = false;
   const started = new Promise((resolve, reject) => { resolveStarted = resolve; rejectStarted = reject; });
   // Register rejection handling while the HTTP exchange is still pending.
   void started.catch(() => {});
+
+  const handleAbortDuringStart = () => {
+    rejectStarted(new DOMException('The operation was aborted.', 'AbortError'));
+  };
+  signal?.addEventListener('abort', handleAbortDuringStart, { once: true });
 
   peerConnection.addEventListener('track', (event) => {
     const stream = event.streams?.[0] || new MediaStream([event.track]);
@@ -62,6 +81,9 @@ export async function connectTutorV2WebRtc({
   });
   peerConnection.addEventListener('connectionstatechange', () => {
     onConnectionState(peerConnection.connectionState);
+    if (peerConnection.connectionState === 'failed') {
+      rejectStarted(new Error('Voice peer connection failed before startup completed.'));
+    }
   });
   micStream.getAudioTracks().forEach((track) => peerConnection.addTrack(track, micStream));
 
@@ -81,13 +103,15 @@ export async function connectTutorV2WebRtc({
   dataChannel.addEventListener('open', () => onDataChannelOpen(dataChannel));
   dataChannel.addEventListener('close', () => {
     rejectStarted(new Error('Voice connection closed before startup completed.'));
-    onDataChannelClose();
+    if (!closingDuringSetup) {
+      onDataChannelClose();
+    }
   });
 
   try {
     const offer = await peerConnection.createOffer();
     await peerConnection.setLocalDescription(offer);
-    await waitForIceGathering(peerConnection);
+    await waitForIceGathering(peerConnection, { signal });
     const offerSdp = peerConnection.localDescription?.sdp || offer.sdp;
     const answerSdp = await connectSdp(sessionId, offerSdp, { signal });
     await peerConnection.setRemoteDescription({ type: 'answer', sdp: answerSdp });
@@ -96,10 +120,13 @@ export async function connectTutorV2WebRtc({
       await started;
       clearTimeout(startupTimer);
     }
+    signal?.removeEventListener('abort', handleAbortDuringStart);
   } catch (error) {
+    closingDuringSetup = true;
     clearTimeout(startupTimer);
-    dataChannel.close();
-    peerConnection.close();
+    signal?.removeEventListener('abort', handleAbortDuringStart);
+    try { dataChannel.close(); } catch {}
+    try { peerConnection.close(); } catch {}
     micStream.getTracks().forEach((track) => track.stop());
     throw error;
   }

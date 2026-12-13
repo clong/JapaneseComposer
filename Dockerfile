@@ -22,6 +22,7 @@ ENV TUTOR_AUDIO_DIR=/data/tutor-audio-v2
 ENV JMDICT_PATH=/data/JMdict_e
 ENV JMDICT_ENTRIES_PATH=/data/jmdict-entries.json
 ENV JMDICT_INDEX_PATH=/data/jmdict-index.json
+ENV JMDICT_DB_PATH=/data/jmdict.sqlite
 
 EXPOSE 5173
 

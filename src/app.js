@@ -59,7 +59,7 @@ import {
   uploadTutorV2Audio
 } from './tutor-v2-api.js';
 import { connectTutorV2WebRtc } from './tutor-v2-transport.js';
-import { createTutorLiveHandoff, createTutorLiveTranscript, isTutorLiveModel, TUTOR_LIVE_MODEL, tutorLiveAppends,
+import { createTutorLiveTranscript, isTutorLiveModel, TUTOR_LIVE_MODEL, tutorLiveAppends,
   tutorLivePaceInstruction, waitForTutorLiveClose } from './tutor-live.js';
 import { analyzeTutorAudioBlob } from './tutor-audio-metrics.js';
 import { diagnosticReport } from './tutor-diagnostic.js';
@@ -76,10 +76,6 @@ const AUTH_LOGOUT_ENDPOINT = '/api/auth/logout';
 const WORKSPACE_ENDPOINT = '/api/workspace';
 const WORKSPACE_DOCUMENT_ENDPOINT = '/api/workspace/document';
 const SYNTHETIC_DOCUMENT_ENDPOINT = '/api/synthetic-document';
-const TUTOR_REALTIME_TOKEN_ENDPOINT = '/api/tutor/realtime-token';
-const TUTOR_LESSON_PLAN_ENDPOINT = '/api/tutor/lesson-plan';
-const TUTOR_TURN_FEEDBACK_ENDPOINT = '/api/tutor/turn-feedback';
-const TUTOR_SESSION_SUMMARY_ENDPOINT = '/api/tutor/session-summary';
 const TUTOR_SESSIONS_ENDPOINT = '/api/tutor/sessions';
 const vocabApiEnabled = typeof window !== 'undefined'
   && window.location
@@ -125,7 +121,6 @@ const TUTOR_AUDIO_STORE = 'clips';
 const TUTOR_AUDIO_MIME_TYPES = ['audio/webm;codecs=opus', 'audio/webm'];
 const TUTOR_RESPONSE_WATCHDOG_MS = 7000;
 const TUTOR_V2_POLL_INTERVAL_MS = 750;
-const TUTOR_INITIAL_RESPONSE_MAX_OUTPUT_TOKENS = 700;
 const TUTOR_RESPONSE_MAX_OUTPUT_TOKENS = 900;
 const TUTOR_DEBUG_EVENT_LIMIT = 200;
 const LOOKUP_CONCURRENCY_LIMIT = 4;
@@ -957,6 +952,8 @@ const pendingLookups = new Map();
 const lookupQueue = [];
 const queuedLookups = new Set();
 const translationCache = new Map();
+const MAX_CLIENT_LOOKUP_CACHE = 2000;
+const MAX_CLIENT_TRANSLATION_CACHE = 500;
 let activeLookupCount = 0;
 let lookupQueueTimer = null;
 let lastLookupStartAt = 0;
@@ -966,6 +963,22 @@ let selectionTranslationController = null;
 let tutorFuriganaInitPending = false;
 let tutorFuriganaUnavailable = false;
 let lastWorkspaceRefreshRequestAt = 0;
+let composerIsComposing = false;
+let localStorageSaveTimer = null;
+let tutorRenderRafId = null;
+let activeTutorPlaybackAudio = null;
+let activeTutorPlaybackObjectUrl = '';
+
+function setBoundedClientCache(cache, key, value, maxEntries) {
+  if (!key) return;
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+}
 function logDictionaryDebug(stage, details = {}) {
   if (typeof console === 'undefined' || typeof console.debug !== 'function') {
     return;
@@ -990,6 +1003,14 @@ let workspaceHydrating = false;
 let localStateLoaded = false;
 let workspaceDeletedDocumentIds = new Set();
 let flashcardAdvanceTimer = null;
+
+function hasPendingWorkspaceSync() {
+  return workspaceSyncPending.size > 0;
+}
+
+function isComposerActivelyEditing() {
+  return Boolean(composerInput && (composerIsComposing || document.activeElement === composerInput));
+}
 const composeSidebarResizeState = {
   active: false,
   pointerId: null,
@@ -1871,9 +1892,16 @@ function initKuromoji() {
       const script = document.createElement('script');
       script.src = `${basePath}assets/kuromoji.js`;
       script.async = true;
-      script.onload = () => resolve(window.kuromoji || null);
+      script.onload = () => {
+        if (!window.kuromoji) {
+          kuromojiScriptPromise = null;
+        }
+        resolve(window.kuromoji || null);
+      };
       script.onerror = () => {
         console.warn('Kuromoji script failed to load', script.src);
+        kuromojiScriptPromise = null;
+        script.remove();
         resolve(null);
       };
       document.head.appendChild(script);
@@ -1883,6 +1911,7 @@ function initKuromoji() {
 
   kuromojiInitPromise = loadApi().then((api) => new Promise((resolve) => {
     if (!api) {
+      kuromojiInitPromise = null;
       resolve(null);
       return;
     }
@@ -1890,6 +1919,7 @@ function initKuromoji() {
     api.builder({ dicPath }).build((error, tokenizer) => {
       if (error) {
         console.warn('Kuromoji init failed', error, dicPath);
+        kuromojiInitPromise = null;
         resolve(null);
         return;
       }
@@ -1918,7 +1948,7 @@ async function resolveReadingForToken(token) {
   const outcome = await lookupDictionaryEntry(lookupKey);
   const result = outcome?.entry || null;
   if (result) {
-    lookupCache.set(lookupKey, result);
+    setBoundedClientCache(lookupCache, lookupKey, result, MAX_CLIENT_LOOKUP_CACHE);
   } else {
     cacheLookupCooldown(lookupKey, outcome?.status || 'miss');
   }
@@ -2281,6 +2311,10 @@ function safeStorageSet(key, value) {
 }
 
 function clearAccountScopedStorageForActiveUser() {
+  if (localStorageSaveTimer) {
+    clearTimeout(localStorageSaveTimer);
+    localStorageSaveTimer = null;
+  }
   const scope = getActiveStorageScope();
   if (scope === 'guest') {
     return;
@@ -2858,10 +2892,25 @@ function clearWorkspaceDocumentDeletionMarkers(syncWorkspace) {
   saveWorkspaceDeletedDocumentIds();
 }
 
-function saveDocumentsToStorage({ syncServer = true } = {}) {
+function flushDocumentsToLocalStorage() {
+  if (localStorageSaveTimer) {
+    clearTimeout(localStorageSaveTimer);
+    localStorageSaveTimer = null;
+  }
   safeStorageSet(STORAGE_KEYS.documents, JSON.stringify(state.documents));
+}
+
+function saveDocumentsToStorage({ syncServer = true, immediateStorage = true, documentId = state.documentId } = {}) {
+  if (immediateStorage) {
+    flushDocumentsToLocalStorage();
+  } else if (!localStorageSaveTimer) {
+    localStorageSaveTimer = setTimeout(() => {
+      localStorageSaveTimer = null;
+      safeStorageSet(STORAGE_KEYS.documents, JSON.stringify(state.documents));
+    }, 400);
+  }
   if (syncServer) {
-    scheduleWorkspaceSync();
+    scheduleWorkspaceSync({ documentId });
   }
 }
 
@@ -2892,9 +2941,9 @@ function buildWorkspacePayload() {
   };
 }
 
-function buildWorkspaceDocumentPayload() {
+function buildWorkspaceDocumentPayload(targetDocumentId = state.documentId) {
   const documents = normalizeDocumentEntries(state.documents);
-  const document = documents.find((doc) => doc.id === state.documentId) || documents[0] || null;
+  const document = documents.find((doc) => doc.id === targetDocumentId) || documents[0] || null;
   if (!document) {
     return null;
   }
@@ -2927,10 +2976,13 @@ function mergeWorkspaceDocuments(localDocuments, remoteDocuments) {
       merged.set(doc.id, doc);
       return;
     }
-    const localIsSaved = doc.isSaved !== false;
-    const remoteIsSaved = existing.isSaved !== false;
-    if (!localIsSaved && remoteIsSaved) {
-      merged.set(doc.id, doc);
+    const localWorkflowVersion = Number.isFinite(doc.workflow?.version) ? doc.workflow.version : 0;
+    const remoteWorkflowVersion = Number.isFinite(existing.workflow?.version) ? existing.workflow.version : 0;
+    if (
+      doc.workflow?.id
+      && existing.workflow?.id === doc.workflow.id
+      && remoteWorkflowVersion > localWorkflowVersion
+    ) {
       return;
     }
 
@@ -3049,7 +3101,9 @@ async function refreshWorkspaceFromServer() {
     return null;
   }
   const remoteWorkspace = await requestWorkspace();
-  if (authState.signingOut || workspaceSyncPending.size) return null;
+  if (!authState.authenticated || authState.signingOut || workspaceHydrating || workspaceSyncInFlight || hasPendingWorkspaceSync() || isComposerActivelyEditing()) {
+    return null;
+  }
   const merged = getMergedWorkspaceStateFromRemote(remoteWorkspace || {});
   if (merged.mergedSnapshot && merged.mergedSnapshot !== merged.localSnapshot) {
     applyWorkspaceState(merged.mergedWorkspace);
@@ -3074,7 +3128,9 @@ function requestWorkspaceRefreshFromActivity() {
     || workspaceHydrating
     || workspaceRefreshInFlight
     || workspaceSyncInFlight
-    || workspaceSyncPending.size
+    || authState.signingOut
+    || hasPendingWorkspaceSync()
+    || isComposerActivelyEditing()
   ) {
     return;
   }
@@ -3084,7 +3140,12 @@ function requestWorkspaceRefreshFromActivity() {
   }
   lastWorkspaceRefreshRequestAt = now;
   runWorkspaceRefreshLoop();
-  void refreshWorkspaceFromServer().catch(() => {});
+  workspaceRefreshInFlight = true;
+  void refreshWorkspaceFromServer()
+    .catch(() => {})
+    .finally(() => {
+      workspaceRefreshInFlight = false;
+    });
 }
 
 function runWorkspaceRefreshLoop() {
@@ -3099,7 +3160,9 @@ function runWorkspaceRefreshLoop() {
         workspaceHydrating
         || workspaceRefreshInFlight
         || workspaceSyncInFlight
-        || workspaceSyncPending.size
+        || authState.signingOut
+        || hasPendingWorkspaceSync()
+        || isComposerActivelyEditing()
         || !authState.authenticated
       ) {
         if (authState.authenticated) {
@@ -3311,7 +3374,7 @@ function renderAuthControls() {
   syncAppAccessLock();
 }
 
-function scheduleWorkspaceSync({ immediate = false, full = false, deleteId = '' } = {}) {
+function scheduleWorkspaceSync({ immediate = false, full = false, deleteId = '', documentId = state.documentId } = {}) {
   if (!authState.authenticated || workspaceHydrating) {
     return;
   }
@@ -3324,7 +3387,7 @@ function scheduleWorkspaceSync({ immediate = false, full = false, deleteId = '' 
     }
     workspaceSyncPending.set(null, { type: 'workspace', payload: buildWorkspacePayload() });
   } else {
-    const payload = buildWorkspaceDocumentPayload();
+    const payload = buildWorkspaceDocumentPayload(documentId);
     if (!payload) return;
     workspaceSyncPending.set(payload.document.id, { type: 'document', payload });
   }
@@ -3335,7 +3398,60 @@ function scheduleWorkspaceSync({ immediate = false, full = false, deleteId = '' 
   }
 }
 
+function flushWorkspaceSyncKeepalive() {
+  if (authState.signingOut) {
+    return;
+  }
+  if (localStorageSaveTimer) {
+    flushDocumentsToLocalStorage();
+  }
+  if (!authState.authenticated || !workspaceSyncPending.size || workspaceSyncInFlight) {
+    return;
+  }
+  if (workspaceSyncTimer) {
+    clearTimeout(workspaceSyncTimer);
+    workspaceSyncTimer = null;
+  }
+  for (const [key, write] of workspaceSyncPending.entries()) {
+    if (write.type === 'workspace') {
+      const serialized = JSON.stringify({ workspace: write.payload });
+      if (serialized.length <= 60000) {
+        workspaceSyncPending.delete(key);
+        void fetch(WORKSPACE_ENDPOINT, {
+          method: 'PUT',
+          credentials: 'include',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json' },
+          body: serialized
+        }).catch(() => {});
+      }
+    } else if (write.type === 'delete') {
+      workspaceSyncPending.delete(key);
+      void fetch(`${WORKSPACE_DOCUMENT_ENDPOINT}/${encodeURIComponent(write.payload)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        keepalive: true
+      }).catch(() => {});
+    } else if (write.type === 'document') {
+      const serialized = JSON.stringify(write.payload);
+      if (serialized.length <= 60000) {
+        workspaceSyncPending.delete(key);
+        void fetch(WORKSPACE_DOCUMENT_ENDPOINT, {
+          method: 'PUT',
+          credentials: 'include',
+          keepalive: true,
+          headers: { 'Content-Type': 'application/json' },
+          body: serialized
+        }).catch(() => {});
+      }
+    }
+  }
+}
+
 function flushWorkspaceSync() {
+  if (localStorageSaveTimer) {
+    flushDocumentsToLocalStorage();
+  }
   clearTimeout(workspaceSyncTimer);
   workspaceSyncTimer = null;
   if (workspaceSyncInFlight) return workspaceSyncInFlight;
@@ -3759,7 +3875,8 @@ function hydrateShareFromDocument(doc) {
 function persistActiveDocument({
   updateList = false,
   normalize = false,
-  markSaved = false
+  markSaved = false,
+  immediateStorage = true
 } = {}) {
   if (!state.documentId) {
     return;
@@ -3817,7 +3934,7 @@ function persistActiveDocument({
     doc.updatedAt = now;
   }
 
-  saveDocumentsToStorage();
+  saveDocumentsToStorage({ immediateStorage });
   safeStorageSet(STORAGE_KEYS.activeDocument, state.documentId);
 
   if (updateList) {
@@ -3902,7 +4019,7 @@ function ensureLocalStateLoaded() {
 }
 
 function saveEntry() {
-  persistActiveDocument();
+  persistActiveDocument({ immediateStorage: false });
 }
 
 function saveVocab({ persist = true } = {}) {
@@ -4807,10 +4924,10 @@ function cacheLookupCooldown(normalized, status) {
     return;
   }
   const ttl = status === 'error' ? LOOKUP_ERROR_TTL_MS : LOOKUP_MISS_TTL_MS;
-  lookupCooldownCache.set(normalized, {
+  setBoundedClientCache(lookupCooldownCache, normalized, {
     status: status === 'error' ? 'error' : 'miss',
     expiresAt: Date.now() + ttl
-  });
+  }, MAX_CLIENT_LOOKUP_CACHE);
 }
 
 function scheduleLookupQueue(delayMs = 0) {
@@ -4852,7 +4969,7 @@ function processLookupQueue() {
       .then((outcome) => {
         const result = outcome?.entry || null;
         if (result) {
-          lookupCache.set(normalized, result);
+          setBoundedClientCache(lookupCache, normalized, result, MAX_CLIENT_LOOKUP_CACHE);
           lookupCooldownCache.delete(normalized);
         } else {
           cacheLookupCooldown(normalized, outcome?.status || 'miss');
@@ -5031,6 +5148,10 @@ function renderPreview() {
   resetPreviewLookupObserver();
   preview.replaceChildren();
 
+  if (state.mode !== 'read') {
+    return;
+  }
+
   if (!state.text.trim()) {
     const placeholder = document.createElement('div');
     placeholder.className = 'vocab-empty';
@@ -5043,6 +5164,8 @@ function renderPreview() {
     void initKuromoji();
   }
 
+  const fragment = document.createDocumentFragment();
+  const observedTokens = [];
   const lines = state.text.split('\n');
   lines.forEach((line, index) => {
     const segments = getLineTokens(line);
@@ -5057,16 +5180,20 @@ function renderPreview() {
         const info = lookupCache.get(lookupWord);
         const readingInfo = segment.reading ? { ...(info || {}), reading: segment.reading } : info;
         const tokenElement = buildTokenElement(raw, readingInfo, lookupWord);
-        preview.appendChild(tokenElement);
-        observePreviewLookupElement(tokenElement, lookupWord);
+        fragment.appendChild(tokenElement);
+        observedTokens.push([tokenElement, lookupWord]);
       } else {
-        preview.appendChild(document.createTextNode(raw));
+        fragment.appendChild(document.createTextNode(raw));
       }
     });
 
     if (index < lines.length - 1) {
-      preview.appendChild(document.createElement('br'));
+      fragment.appendChild(document.createElement('br'));
     }
+  });
+  preview.appendChild(fragment);
+  observedTokens.forEach(([tokenElement, lookupWord]) => {
+    observePreviewLookupElement(tokenElement, lookupWord);
   });
 }
 
@@ -5125,7 +5252,7 @@ function renderImageLightbox() {
   imageLightboxClose.setAttribute('aria-label', copy.imageLightboxClose);
 
   if (!isOpen) {
-    imageLightboxImage.src = '';
+    imageLightboxImage.removeAttribute('src');
     imageLightboxImage.alt = '';
     imageLightboxCaption.textContent = '';
     return;
@@ -6110,7 +6237,7 @@ function renderQuestions() {
 }
 
 function getTutorDisplaySession() {
-  return tutorState.currentSession || tutorState.sessions[0] || null;
+  return tutorState.currentSession || getTutorSessionHistory()[0] || null;
 }
 
 function formatTutorTimestamp(value) {
@@ -6285,14 +6412,7 @@ function getTutorTranscriptTranslationKey(sessionId, turnId) {
 }
 
 function setTutorTranscriptTranslation(key, value) {
-  if (tutorState.transcriptTranslations.has(key)) {
-    tutorState.transcriptTranslations.delete(key);
-  }
-  tutorState.transcriptTranslations.set(key, value);
-  while (tutorState.transcriptTranslations.size > 100) {
-    const oldestKey = tutorState.transcriptTranslations.keys().next().value;
-    tutorState.transcriptTranslations.delete(oldestKey);
-  }
+  setBoundedClientCache(tutorState.transcriptTranslations, key, value, 100);
 }
 
 async function translateTutorTranscriptTurn(sessionId, turnId) {
@@ -7386,6 +7506,10 @@ function renderTutorVocabularyLevelControl(copy) {
 }
 
 function renderTutor() {
+  if (tutorRenderRafId !== null) {
+    cancelAnimationFrame(tutorRenderRafId);
+    tutorRenderRafId = null;
+  }
   const copy = i18n[state.language];
   if (!tutorPage) {
     return;
@@ -7460,9 +7584,9 @@ function renderTutor() {
     chip.setAttribute('aria-pressed', String(active));
   });
   if (tutorHandoff) {
-    setElementText(tutorHandoff, tutorState.controlPending || tutorLiveHandoff.pending ? copy.tutorHandoffPending : copy.tutorHandoff);
+    setElementText(tutorHandoff, tutorState.controlPending ? copy.tutorHandoffPending : copy.tutorHandoff);
     tutorHandoff.title = copy.tutorHandoffHint;
-    tutorHandoff.disabled = !canHandoffTutorTurn() || tutorLiveHandoff.pending || tutorState.controlPending;
+    tutorHandoff.disabled = !canHandoffTutorTurn() || tutorState.controlPending;
   }
   [tutorRepeat, tutorHint, tutorExplain].forEach((button) => {
     if (button) button.disabled = !sessionActive || tutorState.status !== 'listening';
@@ -8576,13 +8700,18 @@ function renderUI() {
 }
 
 function schedulePreviewRender() {
+  if (state.mode !== 'read') {
+    return;
+  }
   if (pendingRender) {
     return;
   }
   pendingRender = true;
   requestAnimationFrame(() => {
     pendingRender = false;
-    renderPreview();
+    if (state.mode === 'read') {
+      renderPreview();
+    }
   });
 }
 
@@ -8610,6 +8739,34 @@ function addToVocab(entry) {
   });
   saveVocab();
   renderVocab();
+  return true;
+}
+
+function addToVocabForDocument(entry, targetDocId = state.documentId) {
+  if (!targetDocId || targetDocId === state.documentId) {
+    return addToVocab(entry);
+  }
+  const targetDoc = state.documents.find((doc) => doc.id === targetDocId);
+  if (!targetDoc) {
+    return false;
+  }
+  const existingVocab = Array.isArray(targetDoc.vocab) ? targetDoc.vocab : [];
+  if (existingVocab.some((item) => item.word === entry.word && item.reading === entry.reading)) {
+    return false;
+  }
+  targetDoc.vocab = normalizeVocabEntries([
+    {
+      word: entry.word,
+      reading: entry.reading,
+      meaning: entry.meaning,
+      addedAt: Date.now()
+    },
+    ...existingVocab
+  ]);
+  targetDoc.isSaved = false;
+  targetDoc.updatedAt = Date.now();
+  saveDocumentsToStorage({ documentId: targetDocId });
+  renderVocabularyPage();
   return true;
 }
 
@@ -8693,9 +8850,9 @@ async function resolveSelectionVocabularyEntry(text) {
     const outcome = await lookupDictionaryEntry(cacheKey);
     const entry = outcome?.entry || null;
     if (entry) {
-      lookupCache.set(cacheKey, entry);
+      setBoundedClientCache(lookupCache, cacheKey, entry, MAX_CLIENT_LOOKUP_CACHE);
       if (normalized && cacheKey !== normalized) {
-        lookupCache.set(normalized, entry);
+        setBoundedClientCache(lookupCache, normalized, entry, MAX_CLIENT_LOOKUP_CACHE);
       }
       return entry;
     } else {
@@ -8709,9 +8866,9 @@ async function resolveSelectionVocabularyEntry(text) {
     return null;
   }
   if (resolved?.source && resolved.source !== 'fallback' && isInformativeSelectionVocabEntry(entry, selectionText)) {
-    lookupCache.set(cacheKey, entry);
+    setBoundedClientCache(lookupCache, cacheKey, entry, MAX_CLIENT_LOOKUP_CACHE);
     if (normalized && cacheKey !== normalized) {
-      lookupCache.set(normalized, entry);
+      setBoundedClientCache(lookupCache, normalized, entry, MAX_CLIENT_LOOKUP_CACHE);
     }
   }
   return entry;
@@ -8899,10 +9056,10 @@ async function requestTranslation(text, { signal, targetLanguage = '' } = {}) {
   }
   const data = await response.json();
   if (cacheKey) {
-    translationCache.set(cacheKey, {
+    setBoundedClientCache(translationCache, cacheKey, {
       data,
       expiresAt: Date.now() + TRANSLATION_CACHE_TTL_MS
-    });
+    }, MAX_CLIENT_TRANSLATION_CACHE);
   }
   return data;
 }
@@ -8960,58 +9117,6 @@ async function requestSyntheticDocument(payload) {
   if (!response.ok) {
     const message = data?.error || 'Synthetic document generation failed';
     throw new Error(message);
-  }
-  return data;
-}
-
-async function requestTutorRealtimeToken(payload) {
-  const response = await fetch(TUTOR_REALTIME_TOKEN_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload || {})
-  });
-  const data = await safeParseJson(response);
-  if (!response.ok) {
-    throw new Error(data?.error || i18n[state.language].tutorTokenError);
-  }
-  return data;
-}
-
-async function requestTutorLessonPlan(payload) {
-  const response = await fetch(TUTOR_LESSON_PLAN_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload || {})
-  });
-  const data = await safeParseJson(response);
-  if (!response.ok) {
-    throw new Error(data?.error || i18n[state.language].tutorLessonError);
-  }
-  return data;
-}
-
-async function requestTutorTurnFeedback(payload) {
-  const response = await fetch(TUTOR_TURN_FEEDBACK_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload || {})
-  });
-  const data = await safeParseJson(response);
-  if (!response.ok) {
-    throw new Error(data?.error || i18n[state.language].tutorFeedbackError);
-  }
-  return data;
-}
-
-async function requestTutorSessionSummary(payload) {
-  const response = await fetch(TUTOR_SESSION_SUMMARY_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload || {})
-  });
-  const data = await safeParseJson(response);
-  if (!response.ok) {
-    throw new Error(data?.error || i18n[state.language].tutorSummaryError);
   }
   return data;
 }
@@ -9201,13 +9306,23 @@ function getActiveTutorSession() {
   return tutorState.currentSession;
 }
 
+function scheduleTutorRender() {
+  if (tutorRenderRafId !== null) {
+    return;
+  }
+  tutorRenderRafId = requestAnimationFrame(() => {
+    tutorRenderRafId = null;
+    renderTutor();
+  });
+}
+
 function updateActiveTutorSession(mutator) {
   if (!tutorState.currentSession) {
     return null;
   }
   mutator(tutorState.currentSession);
   tutorState.currentSession.updatedAt = Date.now();
-  renderTutor();
+  scheduleTutorRender();
   return tutorState.currentSession;
 }
 
@@ -9816,9 +9931,8 @@ function assessmentToLegacyTutorFeedback(assessment) {
       : (normalized.taskCompleted ? 'Target demonstrated.' : 'Keep working on the current target.'),
     correctedPhrase: normalized.correction.corrected,
     explanation: normalized.correction.explanation,
-    estimatedLevel: tutorState.speakingProfile?.overallLevel || '',
-    confidence: Math.max(normalized.transcriptConfidence, normalized.correction.confidence),
-    mistakes: normalized.correction.category ? [normalized.correction.category] : []
+    levelSignal: tutorState.speakingProfile?.overallLevel || '',
+    focus: normalized.correction.category ? [normalized.correction.category] : []
   });
 }
 
@@ -9895,16 +10009,8 @@ function scheduleTutorV2Poll(delay = TUTOR_V2_POLL_INTERVAL_MS) {
   }, delay);
 }
 
-function getRecentTutorTurns() {
-  const session = getActiveTutorSession();
-  if (!session) {
-    return [];
-  }
-  return normalizeTutorSessions([session])[0]?.turns.slice(-8) || [];
-}
-
 async function requestFeedbackForTutorTurn(turn) {
-  if (isTutorLiveModel(tutorState.voiceModel)) return;
+  if (isTutorLiveModel(tutorState.voiceModel) || !tutorState.v2SessionId) return;
   const normalizedTurn = normalizeTutorSessions([{
     id: 'session',
     turns: [turn]
@@ -9913,49 +10019,28 @@ async function requestFeedbackForTutorTurn(turn) {
     return;
   }
   try {
-    if (tutorState.v2SessionId) {
-      await new Promise((resolve) => setTimeout(resolve, tutorState.sidebandConnected ? 900 : 150));
-      if (tutorState.latestAssessment?.turnId === normalizedTurn.id) return;
-      tutorState.directorStatus = 'assessing';
-      const result = await assessTutorV2Turn(normalizedTurn.itemId || normalizedTurn.id, {
-        sessionId: tutorState.v2SessionId,
-        transcript: normalizedTurn.transcript
+    await new Promise((resolve) => setTimeout(resolve, tutorState.sidebandConnected ? 900 : 150));
+    if (tutorState.latestAssessment?.turnId === normalizedTurn.id) return;
+    tutorState.directorStatus = 'assessing';
+    const result = await assessTutorV2Turn(normalizedTurn.itemId || normalizedTurn.id, {
+      sessionId: tutorState.v2SessionId,
+      transcript: normalizedTurn.transcript
+    });
+    if (result?.assessment) {
+      applyTutorV2SessionSnapshot({
+        id: tutorState.v2SessionId,
+        blueprint: tutorState.blueprint,
+        activityState: result.activityState,
+        latestAssessment: result.assessment,
+        director: result.director || { status: tutorState.directorStatus }
       });
-      if (result?.assessment) {
-        applyTutorV2SessionSnapshot({
-          id: tutorState.v2SessionId,
-          blueprint: tutorState.blueprint,
-          activityState: result.activityState,
-          latestAssessment: result.assessment,
-          director: result.director || { status: tutorState.directorStatus }
-        });
-      }
-      if (result?.director?.sidebandConnected === false
-        && tutorState.waitingForTutorResponse
-        && tutorState.status !== 'speaking') {
-        clearTutorResponseWatchdog();
-        requestTutorResponse('assessment_completed');
-      }
-      return;
     }
-    const result = await requestTutorTurnFeedback({
-      transcript: normalizedTurn.transcript,
-      topic: tutorState.currentSession?.topic || tutorState.topic || '',
-      lessonPlan: tutorState.currentSession?.lessonPlan || tutorState.lessonPlan,
-      profile: tutorState.profile,
-      vocabularyLevel: tutorState.vocabularyLevel,
-      recentTurns: getRecentTutorTurns()
-    });
-    const feedback = normalizeTutorFeedback(result?.feedback);
-    if (!feedback) {
-      return;
+    if (result?.director?.sidebandConnected === false
+      && tutorState.waitingForTutorResponse
+      && tutorState.status !== 'speaking') {
+      clearTutorResponseWatchdog();
+      requestTutorResponse('assessment_completed');
     }
-    updateActiveTutorSession((session) => {
-      const existing = session.turns.find((entry) => entry.id === normalizedTurn.id);
-      if (existing) {
-        existing.feedback = feedback;
-      }
-    });
   } catch (error) {
     if (tutorState.v2SessionId
       && !tutorState.sidebandConnected
@@ -9975,7 +10060,6 @@ function sendTutorLiveContext(type, content) {
 }
 
 function handleTutorLiveEvent(event) {
-  tutorLiveHandoff.handle(event);
   const row = tutorState.liveTranscript?.append(event);
   if (row) {
     const turn = upsertTutorTurn({ id: row.id, itemId: row.id, role: row.role,
@@ -10308,7 +10392,6 @@ function handleTutorRealtimeEvent(event) {
 
 function cleanupTutorConnection() {
   tutorState.liveStarted = false;
-  tutorLiveHandoff.reset();
   clearTutorResponseWatchdog();
   stopTutorV2Polling();
   stopAllTutorClipRecorders();
@@ -10411,7 +10494,6 @@ async function connectTutorRealtimeSession(session) {
     },
     onDataChannelClose: () => {
       tutorState.liveStarted = false;
-      tutorLiveHandoff.reset();
       if (['listening', 'thinking', 'speaking'].includes(tutorState.status)) {
         setTutorRuntimeStatus('stopped');
       }
@@ -10419,7 +10501,6 @@ async function connectTutorRealtimeSession(session) {
     onConnectionState: (connectionState) => {
       if (connectionState === 'failed') {
         tutorState.liveStarted = false;
-        tutorLiveHandoff.reset();
         setTutorRuntimeStatus('error', i18n[state.language].tutorTokenError);
       }
     }
@@ -10430,111 +10511,6 @@ async function connectTutorRealtimeSession(session) {
   tutorState.micStream = transport.micStream;
   session.voice = tutorState.voice;
   session.vocabularyLevel = tutorState.vocabularyLevel;
-}
-
-async function connectTutorRealtimeSessionLegacy(session) {
-  if (!navigator.mediaDevices?.getUserMedia) {
-    throw new Error(i18n[state.language].tutorMicMissing);
-  }
-  const micStream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true
-    }
-  });
-  tutorState.micStream = micStream;
-
-  const token = await requestTutorRealtimeToken({
-    topic: session.topic,
-    lessonPlan: session.lessonPlan,
-    profile: tutorState.profile,
-    speechRate: tutorState.speechRate,
-    voice: tutorState.voice,
-    transcriptionLanguage: tutorState.transcriptionLanguage,
-    vocabularyLevel: tutorState.vocabularyLevel
-  });
-  session.model = token?.model || session.model || '';
-  tutorState.voice = normalizeTutorVoice(token?.voice ?? tutorState.voice);
-  session.voice = tutorState.voice;
-  tutorState.speechRate = normalizeTutorSpeechRate(token?.speechRate ?? tutorState.speechRate);
-  tutorState.transcriptionLanguage = normalizeTutorTranscriptionLanguage(token?.transcriptionLanguage ?? tutorState.transcriptionLanguage);
-  tutorState.vocabularyLevel = normalizeTutorVocabularyLevel(token?.vocabularyLevel ?? tutorState.vocabularyLevel);
-  session.vocabularyLevel = tutorState.vocabularyLevel;
-  saveTutorVoiceToStorage();
-  saveTutorTranscriptionLanguageToStorage();
-  saveTutorVocabularyLevelToStorage();
-
-  const pc = new RTCPeerConnection();
-  tutorState.peerConnection = pc;
-  pc.ontrack = (event) => {
-    const stream = event.streams?.[0];
-    if (!stream) {
-      return;
-    }
-    tutorState.remoteStream = stream;
-    if (tutorRemoteAudio) {
-      tutorRemoteAudio.srcObject = stream;
-      if (!tutorAvatarController) void tutorRemoteAudio.play().catch(() => {});
-    }
-    setupTutorRemoteAnalyser(stream);
-  };
-  micStream.getAudioTracks().forEach((track) => {
-    pc.addTrack(track, micStream);
-  });
-
-  const dataChannel = pc.createDataChannel('oai-events');
-  tutorState.dataChannel = dataChannel;
-  dataChannel.addEventListener('message', (event) => {
-    try {
-      handleTutorRealtimeEvent(JSON.parse(event.data));
-    } catch (error) {
-      // Ignore malformed realtime events.
-    }
-  });
-  dataChannel.addEventListener('open', () => {
-    setTutorRuntimeStatus('listening');
-    applyTutorSpeechRate({ deferWhileSpeaking: false });
-    const didRequestInitialResponse = sendTutorRealtimeEvent({
-      type: 'response.create',
-      response: {
-        instructions: [
-          'Start in Japanese. Do not start in English.',
-          `Keep vocabulary at or below ${normalizeTutorVocabularyLevel(tutorState.vocabularyLevel)} unless the learner asks for harder Japanese.`,
-          'Say one short Japanese greeting, mention the topic if useful, then ask one easy Japanese question.',
-          'Use at most 2 short sentences. Do not explain the whole lesson.'
-        ].join(' '),
-        max_output_tokens: TUTOR_INITIAL_RESPONSE_MAX_OUTPUT_TOKENS
-      }
-    });
-    if (didRequestInitialResponse) {
-      scheduleTutorResponseWatchdog('initial_response');
-    }
-    setTutorRuntimeStatus('thinking');
-  });
-  dataChannel.addEventListener('close', () => {
-    if (tutorState.status === 'listening' || tutorState.status === 'thinking' || tutorState.status === 'speaking') {
-      setTutorRuntimeStatus('stopped');
-    }
-  });
-
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  const response = await fetch('https://api.openai.com/v1/realtime/calls', {
-    method: 'POST',
-    body: offer.sdp,
-    headers: {
-      Authorization: `Bearer ${token.value}`,
-      'Content-Type': 'application/sdp'
-    }
-  });
-  if (!response.ok) {
-    throw new Error(i18n[state.language].tutorTokenError);
-  }
-  await pc.setRemoteDescription({
-    type: 'answer',
-    sdp: await response.text()
-  });
 }
 
 function getTutorV2PreferencePayload() {
@@ -10586,29 +10562,6 @@ async function generateTutorLessonPlan() {
     const today = await getTutorV2Today();
     applyTutorV2Today(today || {});
     tutorState.lessonPlan = null;
-    setTutorRuntimeStatus('idle');
-  } catch (error) {
-    setTutorRuntimeStatus('error', error?.message || copy.tutorLessonError);
-  }
-}
-
-async function generateTutorLessonPlanLegacy() {
-  const copy = i18n[state.language];
-  const topic = (tutorTopicInput?.value || tutorState.topic || '').trim();
-  tutorState.topic = topic;
-  setTutorRuntimeStatus('planning');
-  try {
-    const result = await requestTutorLessonPlan({
-      topic,
-      profile: tutorState.profile,
-      vocabularyLevel: tutorState.vocabularyLevel
-    });
-    const lessonPlan = normalizeTutorLessonPlan(result?.lessonPlan);
-    if (!lessonPlan) {
-      throw new Error(copy.tutorLessonError);
-    }
-    tutorState.lessonPlan = lessonPlan;
-    tutorState.topic = lessonPlan.topic || topic;
     setTutorRuntimeStatus('idle');
   } catch (error) {
     setTutorRuntimeStatus('error', error?.message || copy.tutorLessonError);
@@ -10687,85 +10640,12 @@ async function startTutorSession({ diagnostic = false, benchmark = false, resume
   }
 }
 
-async function startTutorSessionLegacy() {
-  const copy = i18n[state.language];
-  if (tutorState.status === 'listening'
-    || tutorState.status === 'thinking'
-    || tutorState.status === 'speaking'
-    || tutorState.status === 'connecting') {
-    return;
-  }
-  tutorState.topic = (tutorTopicInput?.value || tutorState.topic || '').trim();
-  tutorState.error = '';
-  if (tutorState.topic && !tutorState.lessonPlan) {
-    await generateTutorLessonPlan();
-    if (tutorState.status === 'error') {
-      return;
-    }
-  }
-
-  const session = {
-    id: generateTutorId('tutor'),
-    topic: tutorState.topic,
-    vocabularyLevel: normalizeTutorVocabularyLevel(tutorState.vocabularyLevel),
-    lessonPlan: normalizeTutorLessonPlan(tutorState.lessonPlan),
-    status: 'active',
-    startedAt: Date.now(),
-    endedAt: null,
-    turns: [],
-    summary: null,
-    model: '',
-    voice: '',
-    updatedAt: Date.now()
-  };
-  clearTutorResponseWatchdog();
-  tutorState.waitingForTutorResponse = false;
-  tutorState.activeAssistantTurnId = '';
-  tutorState.activeAssistantResponseId = '';
-  tutorState.assistantTurnIdsByResponseId.clear();
-  tutorState.assistantTurnIdsByItemId.clear();
-  tutorState.ignoredUserTranscriptionItemIds.clear();
-  tutorState.tutorAudioOutputActive = false;
-  tutorState.userSpeechWindows.clear();
-  tutorState.currentSession = session;
-  setTutorRuntimeStatus('connecting');
-  try {
-    await connectTutorRealtimeSession(session);
-  } catch (error) {
-    cleanupTutorConnection();
-    tutorState.currentSession = null;
-    setTutorRuntimeStatus('error', error?.message || copy.tutorTokenError);
-  }
-}
-
-function mergeTutorProfileUpdate(profileUpdate) {
-  const current = normalizeTutorProfile(tutorState.profile);
-  const incoming = normalizeTutorProfile(profileUpdate || {});
-  const vocabularyLevel = normalizeTutorVocabularyLevel(tutorState.vocabularyLevel || current.vocabularyLevel);
-  tutorState.profile = normalizeTutorProfile({
-    ...current,
-    ...incoming,
-    vocabularyLevel,
-    strengths: incoming.strengths.length ? incoming.strengths : current.strengths,
-    recurringMistakes: incoming.recurringMistakes.length ? incoming.recurringMistakes : current.recurringMistakes,
-    targetGrammar: incoming.targetGrammar.length ? incoming.targetGrammar : current.targetGrammar,
-    targetVocabulary: incoming.targetVocabulary.length ? incoming.targetVocabulary : current.targetVocabulary,
-    lastPracticedTopics: Array.from(new Set([
-      ...incoming.lastPracticedTopics,
-      tutorState.currentSession?.topic || '',
-      ...current.lastPracticedTopics
-    ].filter(Boolean))).slice(0, 20),
-    updatedAt: Date.now()
-  });
-}
-
 async function stopTutorSession() {
   const session = tutorState.currentSession;
   const v2SessionId = tutorState.v2SessionId;
   if (tutorState.liveClosing) return;
   if (isTutorLiveModel(tutorState.voiceModel) && session) {
     tutorState.liveClosing = true;
-    tutorLiveHandoff.reset();
     const result = await waitForTutorLiveClose(tutorState.dataChannel);
     session.liveUsage = { ...session.liveUsage, ...result };
     if (!result.finalized) tutorState.syncError = 'The voice connection closed without confirmed final usage.';
@@ -10819,18 +10699,35 @@ async function stopTutorSession() {
     }
   }
   const finalSession = normalizeTutorSessions([tutorState.currentSession])[0];
+  const hasLocalFallbackClips = Boolean(v2SessionId) && tutorState.audioClips.some(
+    (clip) => clip.sessionId === v2SessionId && (clip.src.startsWith('data:') || clip.src.startsWith('idb://'))
+  );
   if (finalSession) {
-    tutorState.sessions = [
-      finalSession,
-      ...tutorState.sessions.filter((entry) => entry.id !== finalSession.id)
-    ];
+    if (!v2SessionId || hasLocalFallbackClips) {
+      tutorState.sessions = [
+        finalSession,
+        ...tutorState.sessions.filter((entry) => entry.id !== finalSession.id)
+      ];
+    } else {
+      tutorState.v2Sessions = [
+        {
+          ...finalSession,
+          mission: tutorState.mission,
+          outcome: tutorState.outcome,
+          turnCount: Array.isArray(finalSession.turns) ? finalSession.turns.length : 0
+        },
+        ...tutorState.v2Sessions.filter((entry) => entry.id !== finalSession.id)
+      ];
+    }
   }
   tutorState.currentSession = null;
   tutorState.liveClosing = false;
   tutorState.v2SessionId = '';
   tutorState.directorStatus = 'idle';
   setTutorRuntimeStatus('stopped');
-  await persistTutorState();
+  if (!v2SessionId || hasLocalFallbackClips) {
+    await persistTutorState();
+  }
   try {
     const [today, progress, sessionHistory] = await Promise.all([
       getTutorV2Today(),
@@ -10844,50 +10741,6 @@ async function stopTutorSession() {
     // The completed session is already persisted; refresh can happen on next load.
   }
   renderTutor();
-}
-
-async function stopTutorSessionLegacy() {
-  const session = tutorState.currentSession;
-  cleanupTutorConnection();
-  if (!session) {
-    setTutorRuntimeStatus('idle');
-    return;
-  }
-  session.status = 'completed';
-  session.endedAt = Date.now();
-  session.updatedAt = Date.now();
-  const normalizedSession = normalizeTutorSessions([session])[0];
-  tutorState.currentSession = normalizedSession || session;
-  renderTutor();
-
-  if ((normalizedSession?.turns || []).length) {
-    try {
-      const result = await requestTutorSessionSummary({
-        session: normalizedSession,
-        profile: tutorState.profile,
-        vocabularyLevel: tutorState.vocabularyLevel
-      });
-      const summary = normalizeTutorSessionSummary(result?.summary);
-      if (summary) {
-        tutorState.currentSession.summary = summary;
-        mergeTutorProfileUpdate(summary.profileUpdate || result?.profile);
-      }
-    } catch (error) {
-      // A saved transcript is still useful if final summary fails.
-    }
-  }
-
-  const finalSession = normalizeTutorSessions([tutorState.currentSession])[0];
-  if (finalSession) {
-    tutorState.sessions = [
-      finalSession,
-      ...tutorState.sessions.filter((entry) => entry.id !== finalSession.id)
-    ];
-  }
-  tutorState.currentSession = null;
-  tutorState.lessonPlan = null;
-  setTutorRuntimeStatus('stopped');
-  await persistTutorState();
 }
 
 function toggleTutorMute() {
@@ -10912,16 +10765,6 @@ function canHandoffTutorTurn() {
   return !tutorState.waitingForTutorResponse && !tutorState.activeAssistantResponseId && tutorState.directorStatus !== 'assessing'
     && tutorState.directorStatus !== 'responding';
 }
-
-const tutorLiveHandoff = createTutorLiveHandoff({
-  send: sendTutorRealtimeEvent,
-  canSend: canHandoffTutorTurn,
-  onChange: () => renderTutor(),
-  onError: () => {
-    tutorState.error = i18n[state.language].tutorHandoffError;
-    renderTutor();
-  }
-});
 
 async function handoffTutorTurn() {
   if (!canHandoffTutorTurn()) return false;
@@ -10974,11 +10817,28 @@ function requestTutorGuidance(kind) {
   return didSend;
 }
 
+function stopActiveTutorPlaybackAudio() {
+  if (activeTutorPlaybackAudio) {
+    try {
+      activeTutorPlaybackAudio.pause();
+      activeTutorPlaybackAudio.removeAttribute('src');
+    } catch (error) {
+      // Ignore cleanup errors.
+    }
+    activeTutorPlaybackAudio = null;
+  }
+  if (activeTutorPlaybackObjectUrl) {
+    URL.revokeObjectURL(activeTutorPlaybackObjectUrl);
+    activeTutorPlaybackObjectUrl = '';
+  }
+}
+
 async function playTutorAudioClip(sessionId, clipId) {
   const clip = findTutorAudioClip(sessionId, clipId);
   if (!clip) {
     return;
   }
+  stopActiveTutorPlaybackAudio();
   let src = clip.src;
   let objectUrl = '';
   if (src.startsWith('idb://')) {
@@ -10989,16 +10849,26 @@ async function playTutorAudioClip(sessionId, clipId) {
     objectUrl = URL.createObjectURL(blob);
     src = objectUrl;
   }
+  stopActiveTutorPlaybackAudio();
   const audio = new Audio(src);
-  audio.addEventListener('ended', () => {
-    if (objectUrl) {
-      URL.revokeObjectURL(objectUrl);
+  activeTutorPlaybackAudio = audio;
+  activeTutorPlaybackObjectUrl = objectUrl;
+  const cleanup = () => {
+    if (activeTutorPlaybackAudio === audio) {
+      activeTutorPlaybackAudio = null;
     }
-  }, { once: true });
+    if (objectUrl) {
+      if (activeTutorPlaybackObjectUrl === objectUrl) {
+        activeTutorPlaybackObjectUrl = '';
+      }
+      URL.revokeObjectURL(objectUrl);
+      objectUrl = '';
+    }
+  };
+  audio.addEventListener('ended', cleanup, { once: true });
+  audio.addEventListener('error', cleanup, { once: true });
   await audio.play().catch(() => {
-    if (objectUrl) {
-      URL.revokeObjectURL(objectUrl);
-    }
+    cleanup();
   });
 }
 
@@ -11167,6 +11037,21 @@ function bindEvents() {
     pendingCorrectionResetOnInput = true;
   });
 
+  composerInput.addEventListener('compositionstart', () => {
+    composerIsComposing = true;
+  });
+
+  composerInput.addEventListener('compositionend', () => {
+    composerIsComposing = false;
+  });
+
+  composerInput.addEventListener('blur', () => {
+    composerIsComposing = false;
+    if (localStorageSaveTimer) {
+      flushDocumentsToLocalStorage();
+    }
+  });
+
   composerInput.addEventListener('input', (event) => {
     state.text = event.target.value;
     setActiveDocumentSavedState(false);
@@ -11181,7 +11066,9 @@ function bindEvents() {
       scheduleCorrectionsRender();
     }
     maybeUpdateSelectionTooltip(lastSelectionPoint);
-    renderProofread();
+    if (proofreadButton) {
+      proofreadButton.disabled = proofreadState.status === 'loading' || !state.text.trim();
+    }
   });
 
   composerInput.addEventListener('pointerdown', (event) => {
@@ -11227,7 +11114,11 @@ function bindEvents() {
     clearActiveHover();
     hideTooltip();
     hideSelectionTooltip();
-    schedulePreviewRender();
+    if (state.mode === 'read') {
+      schedulePreviewRender();
+    } else {
+      resetPreviewLookupObserver();
+    }
   });
 
   furiganaToggle.addEventListener('click', () => {
@@ -11321,6 +11212,7 @@ function bindEvents() {
 
   proofreadButton.addEventListener('click', async () => {
     const copy = i18n[state.language];
+    const targetDocId = state.documentId;
     const text = composerInput.value.trim();
     if (!text) {
       setProofreadState({
@@ -11343,18 +11235,30 @@ function bindEvents() {
       if (!output) {
         throw new Error(copy.proofreadError);
       }
-      setProofreadState({
-        status: 'success',
-        content: output,
-        error: '',
-        updatedAt: new Date()
-      });
+      if (state.documentId === targetDocId) {
+        setProofreadState({
+          status: 'success',
+          content: output,
+          error: '',
+          updatedAt: new Date()
+        });
+      } else {
+        const targetDoc = state.documents.find((doc) => doc.id === targetDocId);
+        if (targetDoc) {
+          targetDoc.proofreadContent = output;
+          targetDoc.proofreadUpdatedAt = Date.now();
+          targetDoc.updatedAt = Date.now();
+          saveDocumentsToStorage({ documentId: targetDocId });
+        }
+      }
     } catch (error) {
-      setProofreadState({
-        status: 'error',
-        error: error?.message || copy.proofreadError,
-        updatedAt: null
-      });
+      if (state.documentId === targetDocId) {
+        setProofreadState({
+          status: 'error',
+          error: error?.message || copy.proofreadError,
+          updatedAt: null
+        });
+      }
     }
   });
 
@@ -11686,6 +11590,7 @@ function bindEvents() {
   if (selectionAddToVocab) {
     selectionAddToVocab.addEventListener('click', async () => {
       const copy = i18n[state.language];
+      const targetDocId = state.documentId;
       const text = selectionTooltip.dataset.text?.trim();
       if (!text) {
         return;
@@ -11708,13 +11613,19 @@ function bindEvents() {
         }
         const normalizedEntry = normalizeSelectionVocabEntry(entry, text);
         if (!normalizedEntry) {
-          status.textContent = copy.selectionAddToVocabError;
+          if (state.documentId === targetDocId) {
+            status.textContent = copy.selectionAddToVocabError;
+          }
           return;
         }
-        const added = addToVocab(normalizedEntry);
-        status.textContent = added ? copy.selectionAddToVocabSuccess : copy.selectionAddToVocabDuplicate;
+        const added = addToVocabForDocument(normalizedEntry, targetDocId);
+        if (state.documentId === targetDocId) {
+          status.textContent = added ? copy.selectionAddToVocabSuccess : copy.selectionAddToVocabDuplicate;
+        }
       } catch (error) {
-        status.textContent = copy.selectionAddToVocabError;
+        if (state.documentId === targetDocId) {
+          status.textContent = copy.selectionAddToVocabError;
+        }
       } finally {
         selectionAddToVocab.disabled = false;
         setElementText(selectionAddToVocab, originalLabel || copy.selectionAddToVocab);
@@ -11756,6 +11667,9 @@ function bindEvents() {
 
         if (result?.targetLanguage === 'ja') {
           const romaji = await buildRomajiForText(translation);
+          if (controller.signal.aborted) {
+            return;
+          }
           if (romaji) {
             const romajiLine = document.createElement('div');
             romajiLine.className = 'selection-romaji';
@@ -11786,6 +11700,7 @@ function bindEvents() {
   selectionAskForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const copy = i18n[state.language];
+    const targetDocId = state.documentId;
     const text = selectionTooltip.dataset.text?.trim();
     const question = selectionAskInput.value.trim();
     if (!text) {
@@ -11811,18 +11726,34 @@ function bindEvents() {
       if (!output) {
         throw new Error(copy.selectionAskError);
       }
-      selectionResult.textContent = output;
-      state.questions.unshift({
+      const nextQuestion = {
         selectedText: text,
         question,
         answer: output,
         createdAt: Date.now()
-      });
-      saveQuestions();
-      renderQuestions();
-      selectionAskInput.value = '';
+      };
+      if (state.documentId === targetDocId) {
+        selectionResult.textContent = output;
+        state.questions.unshift(nextQuestion);
+        saveQuestions();
+        renderQuestions();
+        selectionAskInput.value = '';
+      } else {
+        const targetDoc = state.documents.find((doc) => doc.id === targetDocId);
+        if (targetDoc) {
+          targetDoc.questions = normalizeQuestionEntries([
+            nextQuestion,
+            ...(Array.isArray(targetDoc.questions) ? targetDoc.questions : [])
+          ]);
+          targetDoc.isSaved = false;
+          targetDoc.updatedAt = Date.now();
+          saveDocumentsToStorage({ documentId: targetDocId });
+        }
+      }
     } catch (error) {
-      selectionResult.textContent = error?.message || copy.selectionAskError;
+      if (state.documentId === targetDocId) {
+        selectionResult.textContent = error?.message || copy.selectionAskError;
+      }
     } finally {
       selectionAskSubmit.disabled = false;
       selectionAskInput.disabled = false;
@@ -11859,7 +11790,7 @@ function bindEvents() {
 
   document.addEventListener('pointerdown', (event) => {
     const target = event.target;
-    if (!(target instanceof HTMLElement)) {
+    if (!(target instanceof Element)) {
       return;
     }
     if (!selectionTooltip.contains(target)) {
@@ -11924,10 +11855,18 @@ function bindEvents() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       requestWorkspaceRefreshFromActivity();
+    } else if (document.visibilityState === 'hidden') {
+      flushWorkspaceSyncKeepalive();
     }
   });
 
+  window.addEventListener('pagehide', () => {
+    flushWorkspaceSyncKeepalive();
+  });
+
   window.addEventListener('beforeunload', () => {
+    flushWorkspaceSyncKeepalive();
+    stopActiveTutorPlaybackAudio();
     cleanupTutorConnection();
     void tutorAvatarController?.dispose();
   });
@@ -11962,7 +11901,7 @@ async function init() {
       const cached = lookupCache.get(target);
       if (cached) return { status: 'hit', entry: cached };
       const outcome = await lookupDictionaryEntry(target);
-      if (outcome.entry) lookupCache.set(target, outcome.entry);
+      if (outcome.entry) setBoundedClientCache(lookupCache, target, outcome.entry, MAX_CLIENT_LOOKUP_CACHE);
       return outcome;
     }
   });
