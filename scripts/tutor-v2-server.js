@@ -436,9 +436,70 @@ export function rebuildTutorLearningState({
   };
 }
 
-function sanitizeId(value, fallback = '') {
-  const safe = cleanString(value, 160).replace(/[^a-zA-Z0-9_.-]/g, '_');
-  return safe || fallback;
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/webm',
+  'audio/wav',
+  'audio/wave',
+  'audio/x-wav',
+  'audio/ogg',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/aac',
+  'audio/flac'
+]);
+
+const AUDIO_RESPONSE_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; sandbox"
+};
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+export function sanitizeId(value, fallback = '') {
+  const safe = cleanString(value, 160)
+    .replace(/^\.+|\.+$/g, '')
+    .replace(/\.{2,}/g, '_')
+    .replace(/[^a-zA-Z0-9_.-]/g, '_');
+  return safe && /[a-zA-Z0-9]/.test(safe) ? safe : fallback;
+}
+
+export function sanitizeAudioMimeType(value, fallback = '') {
+  const raw = cleanString(value, 120);
+  if (!raw) return fallback;
+  const parts = raw.split(';').map((part) => part.trim()).filter(Boolean);
+  const baseMime = (parts[0] || '').toLowerCase();
+  if (!ALLOWED_AUDIO_MIME_TYPES.has(baseMime)) {
+    return fallback;
+  }
+  const codecParam = parts.slice(1).find((part) => /^codecs=[a-zA-Z0-9_.,\s-]+$/i.test(part));
+  return codecParam ? `${baseMime}; ${codecParam}` : baseMime;
+}
+
+export function isPathWithinDirectory(baseDir, targetPath) {
+  if (!baseDir || !targetPath) return false;
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  return resolvedTarget.startsWith(`${resolvedBase}${path.sep}`);
+}
+
+function decodeRouteParam(value) {
+  try {
+    return decodeURIComponent(value);
+  } catch (error) {
+    const err = new Error('Invalid URL encoding');
+    err.status = 400;
+    throw err;
+  }
 }
 
 function createId(prefix) {
@@ -576,12 +637,29 @@ export function createTutorV2Service({
 
   const controllers = new Map();
   const reassessments = new Map();
+  const backgroundTasks = new Set();
+  let closing = false;
   const learningStore = createTutorLearningStore({ quote: sqlString,
     query: async sql => parseSqliteJson(await runSqlite(workspaceDbPath, sql, { json: true })),
     execute: sql => runSqlite(workspaceDbPath, sql) });
   const configuredDefaultVoice = normalizeTutorVoice(defaultVoice);
   const boundedAudioMaxBytes = Math.max(1024 * 1024, Number(audioMaxBytes) || (60 * 1024 * 1024));
   let lastPruneAt = 0;
+
+  function runBackground(promise, label) {
+    const task = Promise.resolve(promise).catch((error) => {
+      logger.warn?.(`[tutor-v2] ${label} failed`, error?.message || error);
+    }).finally(() => backgroundTasks.delete(task));
+    backgroundTasks.add(task);
+  }
+
+  function safeUnlinkAudio(storagePath) {
+    const candidate = cleanString(storagePath, 2000);
+    if (!isPathWithinDirectory(audioDirectory, candidate)) {
+      return Promise.resolve();
+    }
+    return fs.unlink(candidate).catch(() => {});
+  }
 
   async function ensureSchema() {
     await fs.mkdir(audioDirectory, { recursive: true });
@@ -1759,22 +1837,22 @@ export function createTutorV2Service({
         controller.directorStatus = 'idle';
         controller.processingTurnId = '';
         controller.updatedAt = Date.now();
-        void persistController(controller);
+        runBackground(persistController(controller), 'persist echo-suppressed controller');
         return;
       }
       if (transcript) {
-        void persistTranscriptTurn(controller, {
+        runBackground(persistTranscriptTurn(controller, {
           turnId,
           itemId: event.item_id,
           role: 'user',
           transcript,
           status: 'completed',
           endedAt: Date.now()
-        });
+        }), 'persist user transcript turn');
         controller.directorStatus = 'assessing';
         controller.processingTurnId = turnId;
         controller.updatedAt = Date.now();
-        void (async () => {
+        runBackground((async () => {
           await assessTurn(controller, {
             turnId,
             transcript,
@@ -1791,7 +1869,7 @@ export function createTutorV2Service({
             type: 'response.create',
             response: { max_output_tokens: 480 }
           });
-          void persistController(controller);
+          runBackground(persistController(controller), 'persist directed turn controller');
         })().catch((error) => {
           logger.warn?.('[tutor-v2] directed turn failed', error?.message || error);
           controller.directorStatus = 'responding';
@@ -1803,7 +1881,7 @@ export function createTutorV2Service({
               max_output_tokens: 300
             }
           });
-        });
+        }), 'finish directed turn');
       }
     }
     if (event.type === 'response.output_audio_transcript.done' || event.type === 'response.audio_transcript.done') {
@@ -1830,7 +1908,7 @@ export function createTutorV2Service({
         if (existingIndex === -1) controller.recentTurns.push(turn);
         else controller.recentTurns[existingIndex] = { ...controller.recentTurns[existingIndex], ...turn };
         controller.recentTurns = controller.recentTurns.slice(-MAX_RECENT_TURNS);
-        void persistTranscriptTurn(controller, turn);
+        runBackground(persistTranscriptTurn(controller, turn), 'persist assistant transcript turn');
       }
     }
     if (event.type === 'response.created') {
@@ -1847,23 +1925,23 @@ export function createTutorV2Service({
         const itemId = cleanString(item.id, 140);
         const turnId = resolveTutorAssistantTurnId({ itemId, responseId });
         if (!turnId) return;
-        void persistTranscriptTurn(controller, {
+        runBackground(persistTranscriptTurn(controller, {
           turnId,
           itemId,
           responseId,
           role: 'assistant',
           status: cleanString(event.response?.status, 80),
           endedAt: Date.now()
-        });
+        }), 'persist response.done turn');
       });
       const calls = responseOutput
         .filter((item) => item?.type === 'function_call');
-      calls.forEach((call) => void handleToolCall(controller, call));
+      calls.forEach((call) => runBackground(handleToolCall(controller, call), 'handle sideband tool call'));
       if (!calls.length) {
         controller.directorStatus = 'idle';
         controller.processingTurnId = '';
       }
-      void persistController(controller);
+      runBackground(persistController(controller), 'persist response.done controller');
     }
   }
 
@@ -1874,7 +1952,7 @@ export function createTutorV2Service({
   }
 
   function scheduleSideband(controller, callId, attempt = 0, delayMs = SIDEBAND_INITIAL_DELAY_MS) {
-    if (!callId || !apiKey || controller.status !== 'active') return;
+    if (closing || !callId || !apiKey || controller.status !== 'active') return;
     clearSidebandRetry(controller);
     controller.callId = callId;
     controller.sidebandAttempt = attempt;
@@ -1914,7 +1992,7 @@ export function createTutorV2Service({
           requestId
         });
         scheduleSideband(controller, callId, attempt + 1, retryDelay);
-        void persistController(controller);
+        runBackground(persistController(controller), 'persist sideband retry controller');
         return;
       }
       controller.trace = reduceTutorRealtimeTrace(controller.trace, { type: 'sideband.error' });
@@ -1943,7 +2021,7 @@ export function createTutorV2Service({
       if (isTutorLiveModel(controller.model)) {
         controller.liveGreeting.start();
         controller.updatedAt = Date.now();
-        void persistController(controller);
+        runBackground(persistController(controller), 'persist live sideband open controller');
         return;
       }
       const instructions = buildTutorV2RealtimeInstructions({
@@ -2011,7 +2089,7 @@ export function createTutorV2Service({
         retryScheduled = true;
         scheduleSideband(controller, callId, 0, controller.liveReconnects * 1000);
       }
-      if (!retryScheduled) void persistController(controller);
+      if (!retryScheduled) runBackground(persistController(controller), 'persist sideband close controller');
     });
   }
 
@@ -2064,7 +2142,7 @@ export function createTutorV2Service({
         usage: (value, finalized, reason) => {
           controller.liveFinalized = finalized;
           controller.metrics.liveUsage = { seconds: Number(value?.seconds) || 0, finalized, reason: reason || '' };
-          void persistController(controller);
+          runBackground(persistController(controller), 'persist live usage controller');
         },
         onAudio: (event) => controller.liveAudio.append(event),
         logError: (error) => logger.warn?.('[tutor-live]', error?.message || error)
@@ -2919,7 +2997,7 @@ export function createTutorV2Service({
       WHERE user_id = ${sqlString(actor.id)}
         AND session_id = ${sqlString(safeSessionId)};
     `, { json: true }));
-    await Promise.all(audioRows.map((row) => fs.unlink(row.storage_path).catch(() => {})));
+    await Promise.all(audioRows.map((row) => safeUnlinkAudio(row.storage_path)));
     await runSqlite(workspaceDbPath, `
       BEGIN;
       ${learningStore.deleteSql(actor.id, safeSessionId)}
@@ -2977,7 +3055,7 @@ export function createTutorV2Service({
       FROM user_tutor_audio_v2
       WHERE user_id = ${sqlString(actor.id)};
     `, { json: true }));
-    await Promise.all(audioRows.map((row) => fs.unlink(row.storage_path).catch(() => {})));
+    await Promise.all(audioRows.map((row) => safeUnlinkAudio(row.storage_path)));
     controllers.forEach((controller, key) => {
       if (controller.userId !== actor.id) return;
       controller.liveDirector?.cancel();
@@ -3039,12 +3117,25 @@ export function createTutorV2Service({
       error.status = 400;
       throw error;
     }
-    const mimeType = cleanString(req.headers['content-type'], 120) || 'audio/webm';
+    const rawContentType = cleanString(req.headers['content-type'], 120);
+    const mimeType = rawContentType
+      ? sanitizeAudioMimeType(rawContentType)
+      : 'audio/webm';
+    if (!mimeType) {
+      const error = new Error('Unsupported audio media type');
+      error.status = 415;
+      throw error;
+    }
     const clipId = createId('clip');
     const extension = mimeTypeToExtension(mimeType);
     const userDir = path.join(audioDirectory, sanitizeId(actor.id, 'local'), sanitizeId(sessionId));
     await fs.mkdir(userDir, { recursive: true });
     const storagePath = path.join(userDir, `${sanitizeId(clipId)}.${extension}`);
+    if (!isPathWithinDirectory(audioDirectory, storagePath)) {
+      const error = new Error('Invalid audio storage path');
+      error.status = 400;
+      throw error;
+    }
     await fs.writeFile(storagePath, bytes);
     const now = Date.now();
     const expiresAt = pinned || benchmark ? null : now + (TUTOR_V2_AUDIO_RETENTION_DAYS * 24 * 60 * 60 * 1000);
@@ -3071,7 +3162,7 @@ export function createTutorV2Service({
     `;
     await runSqlite(workspaceDbPath, sql);
     if (Date.now() - lastPruneAt > ACTIVITY_POLL_CACHE_MS * 1000) {
-      void pruneExpiredAudio();
+      runBackground(pruneExpiredAudio(), 'prune expired audio');
     }
     let pronunciation = null;
     if (speaker === 'user' && controller.preferences.externalSpeechConsent
@@ -3245,7 +3336,7 @@ export function createTutorV2Service({
       if (row.session_id === activeSessionId) activeDurationMs -= Number(row.duration_ms) || 0;
     });
     if (!remove.length) return;
-    await Promise.all(remove.map((row) => fs.unlink(row.storage_path).catch(() => {})));
+    await Promise.all(remove.map((row) => safeUnlinkAudio(row.storage_path)));
     const clipIds = remove.map((row) => sqlString(row.clip_id)).join(',');
     await runSqlite(workspaceDbPath, `
       DELETE FROM user_tutor_audio_analysis_v2
@@ -3313,9 +3404,10 @@ export function createTutorV2Service({
     const rows = parseSqliteJson(await runSqlite(workspaceDbPath, sql, { json: true }));
     if (!rows.length) return null;
     const storagePath = cleanString(rows[0].storage_path, 2000);
-    if (!storagePath || !path.resolve(storagePath).startsWith(path.resolve(audioDirectory))) return null;
+    if (!storagePath || !isPathWithinDirectory(audioDirectory, storagePath)) return null;
     const bytes = await fs.readFile(storagePath).catch(() => null);
-    return bytes ? { bytes, mimeType: rows[0].mime_type || 'audio/webm' } : null;
+    const safeMimeType = sanitizeAudioMimeType(rows[0].mime_type, 'application/octet-stream');
+    return bytes ? { bytes, mimeType: safeMimeType } : null;
   }
 
   async function pruneExpiredAudio() {
@@ -3330,14 +3422,13 @@ export function createTutorV2Service({
         AND expires_at <= ${now};
     `;
     const rows = parseSqliteJson(await runSqlite(workspaceDbPath, sql, { json: true }));
-    await Promise.all(rows.map((row) => fs.unlink(row.storage_path).catch(() => {})));
+    await Promise.all(rows.map((row) => safeUnlinkAudio(row.storage_path)));
     if (rows.length) {
-      const clipIds = rows.map((row) => sqlString(row.clip_id)).join(',');
       const clauses = rows.map((row) => `(
         user_id = ${sqlString(row.user_id)} AND clip_id = ${sqlString(row.clip_id)}
       )`);
       await runSqlite(workspaceDbPath, `
-        DELETE FROM user_tutor_audio_analysis_v2 WHERE clip_id IN (${clipIds});
+        DELETE FROM user_tutor_audio_analysis_v2 WHERE ${clauses.join(' OR ')};
         DELETE FROM user_tutor_audio_v2 WHERE ${clauses.join(' OR ')};
       `);
     }
@@ -3424,7 +3515,7 @@ export function createTutorV2Service({
       const sessionMatch = pathname.match(/^\/api\/tutor\/v2\/sessions\/([^/]+)$/);
       const reassessMatch = pathname.match(/^\/api\/tutor\/v2\/sessions\/([^/]+)\/reassess$/);
       if (reassessMatch && req.method === 'POST') {
-        const controller = await readController(actor.id, sanitizeId(decodeURIComponent(reassessMatch[1])));
+        const controller = await readController(actor.id, sanitizeId(decodeRouteParam(reassessMatch[1])));
         if (!controller?.activityState.diagnostic) { writeJson(res, 404, { error: 'Baseline not found.' }); return true; }
         const old = await learningStore.audit(actor.id, controller.id);
         if (old?.status === 'completed' || reassessments.has(actor.id)) {
@@ -3435,7 +3526,7 @@ export function createTutorV2Service({
         }
         const audit = { revision: (old?.revision || 0) + 1, status: 'running', startedAt: Date.now(), completed: 0, total: 0 };
         // Reserve the account before the first write so concurrent clicks cannot launch duplicate audits.
-        const pending = Promise.withResolvers();
+        const pending = createDeferred();
         reassessments.set(actor.id, pending.promise);
         try {
           await runSqlite(workspaceDbPath, learningStore.auditSql(actor.id, controller.id, audit));
@@ -3451,7 +3542,7 @@ export function createTutorV2Service({
         writeJson(res, 200, { learningPlan: plan }); return true;
       }
       if (sessionMatch && req.method === 'GET') {
-        const controller = await readController(actor.id, sanitizeId(decodeURIComponent(sessionMatch[1])));
+        const controller = await readController(actor.id, sanitizeId(decodeRouteParam(sessionMatch[1])));
         if (!controller) {
           writeJson(res, 404, { error: 'Tutor session not found' });
           return true;
@@ -3479,13 +3570,13 @@ export function createTutorV2Service({
       }
 
       if (sessionMatch && req.method === 'DELETE') {
-        writeJson(res, 200, await deleteSession(actor, decodeURIComponent(sessionMatch[1])));
+        writeJson(res, 200, await deleteSession(actor, decodeRouteParam(sessionMatch[1])));
         return true;
       }
 
       const controlMatch = pathname.match(/^\/api\/tutor\/v2\/sessions\/([^/]+)\/control$/);
       if (controlMatch && req.method === 'POST') {
-        const controller = await readController(actor.id, sanitizeId(decodeURIComponent(controlMatch[1])));
+        const controller = await readController(actor.id, sanitizeId(decodeRouteParam(controlMatch[1])));
         if (!controller || controller.status !== 'active' || !controller.liveDirector) {
           writeJson(res, 409, { error: 'The voice connection is not ready.' }); return true;
         }
@@ -3517,7 +3608,7 @@ export function createTutorV2Service({
           writeJson(res, 501, { error: 'Missing OPENAI_API_KEY' });
           return true;
         }
-        const controller = await readController(actor.id, sanitizeId(decodeURIComponent(connectMatch[1])));
+        const controller = await readController(actor.id, sanitizeId(decodeRouteParam(connectMatch[1])));
         if (!controller || controller.status !== 'active') {
           writeJson(res, 404, { error: 'Active tutor session not found' });
           return true;
@@ -3542,7 +3633,7 @@ export function createTutorV2Service({
 
       const endMatch = pathname.match(/^\/api\/tutor\/v2\/sessions\/([^/]+)\/end$/);
       if (endMatch && req.method === 'POST') {
-        const controller = await readController(actor.id, sanitizeId(decodeURIComponent(endMatch[1])));
+        const controller = await readController(actor.id, sanitizeId(decodeRouteParam(endMatch[1])));
         if (!controller) {
           writeJson(res, 404, { error: 'Tutor session not found' });
           return true;
@@ -3570,7 +3661,7 @@ export function createTutorV2Service({
           return true;
         }
         const assessment = await assessTurn(controller, {
-          turnId: sanitizeId(decodeURIComponent(assessmentMatch[1])),
+          turnId: sanitizeId(decodeRouteParam(assessmentMatch[1])),
           transcript: cleanString(body.transcript, 12000),
           acoustic: body.acoustic || {}
         });
@@ -3588,21 +3679,22 @@ export function createTutorV2Service({
 
       const audioUploadMatch = pathname.match(/^\/api\/tutor\/v2\/turns\/([^/]+)\/audio$/);
       if (audioUploadMatch && req.method === 'POST') {
-        const clip = await storeAudio(actor, requestUrl, req, decodeURIComponent(audioUploadMatch[1]));
+        const clip = await storeAudio(actor, requestUrl, req, decodeRouteParam(audioUploadMatch[1]));
         writeJson(res, 201, { clip });
         return true;
       }
 
       const audioReadMatch = pathname.match(/^\/api\/tutor\/v2\/audio\/([^/]+)$/);
       if (audioReadMatch && req.method === 'GET') {
-        const audio = await readAudio(actor, sanitizeId(decodeURIComponent(audioReadMatch[1])));
+        const audio = await readAudio(actor, sanitizeId(decodeRouteParam(audioReadMatch[1])));
         if (!audio) {
           writeJson(res, 404, { error: 'Audio not found' });
           return true;
         }
         res.writeHead(200, {
           'Content-Type': audio.mimeType,
-          'Cache-Control': 'private, max-age=3600'
+          'Cache-Control': 'private, max-age=3600',
+          ...AUDIO_RESPONSE_SECURITY_HEADERS
         });
         res.end(audio.bytes);
         return true;
@@ -3685,12 +3777,17 @@ export function createTutorV2Service({
     } catch (error) {
       const status = Number.isFinite(error?.status) ? Math.trunc(error.status) : 500;
       logger.error?.('[tutor-v2] request failed', error);
-      writeJson(res, status, { error: error?.message || 'Tutor v2 request failed' });
+      const clientMessage = status >= 500 && /sqlite3/i.test(String(error?.message || ''))
+        ? 'Tutor v2 storage error'
+        : (error?.message || 'Tutor v2 request failed');
+      writeJson(res, status, { error: clientMessage });
       return true;
     }
   }
 
   async function close() {
+    closing = true;
+    controllers.forEach(clearSidebandRetry);
     await Promise.allSettled(reassessments.values());
     await Promise.allSettled(Array.from(controllers.values())
       .filter((controller) => controller.liveDirector)
@@ -3700,12 +3797,15 @@ export function createTutorV2Service({
         await controller.pendingDiagnosticWrites;
         controller.liveAudio?.clear();
       }));
-    controllers.forEach((controller) => {
-      clearSidebandRetry(controller);
-      if (controller.ws) {
-        try { controller.ws.close(); } catch (error) { /* Ignore shutdown errors. */ }
-      }
-    });
+    // Both session.closed and the socket close handler can enqueue final writes.
+    await Promise.allSettled(Array.from(controllers.values(), ({ ws }) => {
+      if (!ws || ws.readyState === WebSocket.CLOSED) return;
+      return new Promise((resolve) => {
+        ws.once('close', resolve);
+        ws.close();
+      });
+    }));
+    while (backgroundTasks.size) await Promise.allSettled(backgroundTasks);
     controllers.clear();
   }
 

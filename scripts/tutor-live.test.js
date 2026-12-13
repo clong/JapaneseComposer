@@ -365,7 +365,7 @@ test('Live browser connection waits for session.started and releases media on fa
   assert.equal(stopped, 2);
 });
 
-test('Live migration persists raw captions and deletes them with the session', async () => {
+test('Live migration deletes captions with the session and drains usage writes on shutdown', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'tutor-live-test-'));
   const databasePath = path.join(directory, 'test.sqlite');
   const query = (sql) => JSON.parse(execFileSync('sqlite3', ['-json', databasePath, sql], { encoding: 'utf8' }) || '[]');
@@ -383,8 +383,13 @@ test('Live migration persists raw captions and deletes them with the session', a
     }
     close() { this.readyState = 3; this.emit('close'); }
   }
+  let delayWrites = false;
   const service = createTutorV2Service({ apiKey: 'test-secret', workspaceDbPath: 'memory', audioDirectory: directory,
-    runSqlite: async (_path, sql, options) => options?.json ? JSON.stringify(db.prepare(sql).all()) : db.exec(sql),
+    runSqlite: async (_path, sql, options) => {
+      if (options?.json) return JSON.stringify(db.prepare(sql).all());
+      if (delayWrites) await new Promise(resolve => setImmediate(resolve));
+      return db.exec(sql);
+    },
     sqlString: (value) => `'${String(value).replaceAll("'", "''")}'`, parseSqliteJson: (value) => JSON.parse(value || '[]'),
     writeJson: (res, statusCode, body) => { res.statusCode = statusCode; res.body = body; },
     getActor: async () => ({ id: 'local' }), WebSocketImpl: FakeSocket,
@@ -435,6 +440,14 @@ test('Live migration persists raw captions and deletes them with the session', a
     await new Promise((resolve) => setTimeout(resolve, 10));
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM user_tutor_sessions_v2').get().n, 0);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM user_tutor_live_fragments').get().n, 0);
+
+    const last = (await request('/api/tutor/v2/diagnostic', 'POST', '{}')).body.session.id;
+    await request(`/api/tutor/v2/sessions/${last}/connect`, 'POST', 'offer');
+    await new Promise(resolve => setTimeout(resolve, 280));
+    delayWrites = true;
+    await service.close();
+    const metrics = db.prepare(`SELECT payload FROM user_tutor_quality_metrics_v2 WHERE session_id='${last}'`).get();
+    assert.deepEqual(JSON.parse(metrics.payload).liveUsage, { seconds: 2, finalized: true, reason: '' });
   } finally {
     await service.close(); await rm(directory, { recursive: true, force: true });
   }
@@ -541,8 +554,15 @@ test('adaptive baseline persists question evidence, survives pause/resume, and d
     assert.equal(audit.status, 'failed');
     assert.deepEqual(query('SELECT assessment FROM user_tutor_turn_assessments'), beforeAudit);
     failAuditCommit = false;
-    const retries = await Promise.all([request(`${base}/reassess`, 'POST', '{}'), request(`${base}/reassess`, 'POST', '{}')]);
-    assert.ok(retries.every(response => response.statusCode === 202));
+    // Exercise the deferred promise on the successful path, as on Node 20.
+    const originalWithResolvers = Promise.withResolvers;
+    try {
+      Promise.withResolvers = undefined;
+      const retries = await Promise.all([request(`${base}/reassess`, 'POST', '{}'), request(`${base}/reassess`, 'POST', '{}')]);
+      assert.ok(retries.every(response => response.statusCode === 202));
+    } finally {
+      Promise.withResolvers = originalWithResolvers;
+    }
     for (let i = 0; i < 30; i += 1) {
       await new Promise(resolve => setTimeout(resolve, 25));
       audit = (await request(base)).body.session.reassessment;

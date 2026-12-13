@@ -13,7 +13,7 @@ export const READING_TABLE_SQL = `${ALOUD_REFERENCE_SQL}
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );`;
 
-const sqlString = (value) => `'${String(value).replaceAll("'", "''")}'`;
+const sqlString = (value) => `'${String(value).replace(/\0/g, '').replaceAll("'", "''")}'`;
 function record(row) {
   return row ? { id: row.session_id, revision: row.revision, deleted: Boolean(row.deleted), session: row.deleted ? null : validateSession(JSON.parse(row.payload)) } : null;
 }

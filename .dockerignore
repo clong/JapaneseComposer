@@ -1,5 +1,13 @@
 .git
 node_modules
+data
+data/
+dist
+dist/
+.env
+.env.*
+.codex-ui-shell.cjs
+.ui-shell-*.cjs
 docs/qa/tutor-avatars
 scripts/fixtures/tutor-avatar
 scripts/build-pikachu.py
