@@ -2295,7 +2295,15 @@ function formatCopy(template, replacements = {}) {
 
 function isSupportedImageSource(value) {
   const source = String(value || '').trim();
-  return /^data:image\//i.test(source) || source.startsWith('/api/workspace-image/');
+  if (/^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(source)) {
+    return true;
+  }
+  if (!source.startsWith('/api/workspace-image/') || source.includes('?') || source.includes('#') || source.includes('\0')) {
+    return false;
+  }
+  const segments = source.slice('/api/workspace-image/'.length).split('/');
+  return segments.length === 2
+    && segments.every((segment) => segment && segment !== '.' && segment !== '..' && !segment.includes('%2f') && !segment.includes('%2F') && !segment.includes('%5c') && !segment.includes('%5C'));
 }
 
 function normalizeDocumentImages(images) {
@@ -3191,6 +3199,11 @@ function syncAppAccessLock() {
   if (tutorPage) {
     tutorPage.toggleAttribute('inert', isLocked);
     tutorPage.setAttribute('aria-hidden', String(isLocked));
+  }
+  const readingPageEl = document.querySelector('#reading-page');
+  if (readingPageEl) {
+    readingPageEl.toggleAttribute('inert', isLocked);
+    readingPageEl.setAttribute('aria-hidden', String(isLocked));
   }
   if (composerInput) {
     composerInput.readOnly = isLocked || state.mode === 'read' || (isTeacherWorkflow && state.mode === 'edit');

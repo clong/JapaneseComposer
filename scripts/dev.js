@@ -1,6 +1,6 @@
 import http from 'node:http';
 import path from 'node:path';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -98,6 +98,30 @@ const STUDENT_WORKFLOW_ACTIONS = new Set(['submit', 'mark_final']);
 const TEACHER_WORKFLOW_ACTIONS = new Set(['return_review']);
 const MAX_IMAGES_PER_DOCUMENT = 8;
 const MAX_DOCUMENT_IMAGE_SOURCE_LENGTH = 500000;
+const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024;
+const ALLOWED_WORKSPACE_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif'
+]);
+const ALLOWED_AUDIO_MIME_TYPES = new Set([
+  'audio/webm',
+  'audio/wav',
+  'audio/wave',
+  'audio/x-wav',
+  'audio/ogg',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/mp4',
+  'audio/m4a',
+  'audio/aac',
+  'audio/flac'
+]);
+const MEDIA_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "default-src 'none'; sandbox"
+};
 const LOOKUP_HIT_TTL_MS = 5 * 60 * 1000;
 const LOOKUP_MISS_TTL_MS = 10 * 60 * 1000;
 const LOOKUP_ERROR_TTL_MS = 60 * 1000;
@@ -166,6 +190,15 @@ async function runNodeScript(scriptPath, envOverrides = {}) {
   });
 }
 
+function safeConstantTimeEqual(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string') {
+    return false;
+  }
+  const leftDigest = createHash('sha256').update(left).digest();
+  const rightDigest = createHash('sha256').update(right).digest();
+  return timingSafeEqual(leftDigest, rightDigest);
+}
+
 async function ensureLocalDictionaryAvailable() {
   const hasEntries = await pathExists(localEntriesPath);
   const hasIndex = await pathExists(localIndexPath);
@@ -173,11 +206,16 @@ async function ensureLocalDictionaryAvailable() {
     return;
   }
 
-  await fs.mkdir(dataDir, { recursive: true });
+  await Promise.all([
+    fs.mkdir(dataDir, { recursive: true }),
+    fs.mkdir(path.dirname(localRawDictionaryPath), { recursive: true }),
+    fs.mkdir(path.dirname(localEntriesPath), { recursive: true }),
+    fs.mkdir(path.dirname(localIndexPath), { recursive: true })
+  ]);
 
   if (!await pathExists(localRawDictionaryPath)) {
     console.log('Local JMdict files missing. Downloading JMdict_e.gz...');
-    const response = await fetch(jmdictDownloadUrl);
+    const response = await fetchWithTimeout(jmdictDownloadUrl, {}, 30000);
     if (!response.ok) {
       throw new Error(`JMdict download failed with status ${response.status}`);
     }
@@ -286,7 +324,7 @@ function requireBasicAuth(req, res) {
   }
 
   const credentials = parseBasicAuth(req.headers.authorization);
-  if (!credentials || credentials.password !== BASIC_AUTH_PASSWORD) {
+  if (!credentials || !safeConstantTimeEqual(credentials.password, BASIC_AUTH_PASSWORD)) {
     res.writeHead(401, {
       'Content-Type': 'text/plain; charset=utf-8',
       'WWW-Authenticate': `Basic realm="${BASIC_AUTH_REALM}", charset="UTF-8"`
@@ -305,7 +343,12 @@ function requireBasicAuth(req, res) {
   return true;
 }
 
-await fs.mkdir(dataDir, { recursive: true });
+await Promise.all([
+  fs.mkdir(dataDir, { recursive: true }),
+  fs.mkdir(path.dirname(vocabDbPath), { recursive: true }),
+  fs.mkdir(path.dirname(workspaceDbPath), { recursive: true }),
+  fs.mkdir(tutorV2AudioDirectory, { recursive: true })
+]);
 debug('Data directory ready:', dataDir);
 
 let vocabDbReady = false;
@@ -381,8 +424,15 @@ const lookupEnglishDictionary = localDictionary ? createEnglishDictionarySearch(
 const localLookupCache = new Map();
 debug(localDictionary ? 'Local dictionary loaded.' : 'Local dictionary not found.');
 
-debug('Running build script...');
-await import('./build.js');
+const shouldBuildOnStart = process.env.BUILD_ON_START === '1'
+  || (process.env.NODE_ENV !== 'production' && process.env.BUILD_ON_START !== '0')
+  || !(await pathExists(path.join(distDir, 'index.html')));
+if (shouldBuildOnStart) {
+  debug('Running build script...');
+  await import('./build.js');
+} else {
+  debug('Using prebuilt dist/ assets.');
+}
 
 function logLookupDebug(stage, details = {}) {
   const payload = typeof details === 'object' && details !== null
@@ -465,11 +515,35 @@ const readingApi = createReadingApi({
   getUser: (req, res) => requireAuthenticatedUser(workspaceDbPath, req, res),
   isDbReady: () => workspaceDbReady
 });
-const server = http.createServer(async (req, res) => {
+const server = http.createServer((req, res) => {
+  void handleHttpRequest(req, res).catch((error) => {
+    console.error('[server] unhandled request error:', error);
+    if (!res.headersSent) {
+      if (error?.status === 413) {
+        writeJson(res, 413, { error: 'Request body too large' });
+      } else {
+        writeJson(res, 500, { error: 'Internal server error' });
+      }
+      return;
+    }
+    if (!res.writableEnded) {
+      res.end();
+    }
+  });
+});
+
+async function handleHttpRequest(req, res) {
   if (!requireBasicAuth(req, res)) {
     return;
   }
-  const requestUrl = new URL(req.url || '/', 'http://localhost');
+  let requestUrl;
+  try {
+    requestUrl = new URL(req.url || '/', 'http://localhost');
+  } catch (error) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad request');
+    return;
+  }
   const isPublicAuthRoute = requestUrl.pathname === '/api/auth/session'
     || requestUrl.pathname === '/api/auth/google/start'
     || requestUrl.pathname === '/api/auth/google/callback'
@@ -576,7 +650,7 @@ const server = http.createServer(async (req, res) => {
     const state = requestUrl.searchParams.get('state');
     const cookies = parseCookies(req);
     const expectedState = cookies[OAUTH_STATE_COOKIE_NAME] || '';
-    if (!code || !state || !expectedState || state !== expectedState) {
+    if (!code || !state || !expectedState || !safeConstantTimeEqual(state, expectedState)) {
       const secure = shouldUseSecureCookies(req);
       res.writeHead(302, {
         Location: buildAppUrlWithQuery(req, { auth: 'state_mismatch' }),
@@ -719,7 +793,8 @@ const server = http.createServer(async (req, res) => {
       }
       res.writeHead(200, {
         'Content-Type': audio.mimeType,
-        'Cache-Control': 'private, max-age=31536000'
+        'Cache-Control': 'private, max-age=31536000',
+        ...MEDIA_SECURITY_HEADERS
       });
       res.end(audio.bytes);
       return;
@@ -807,7 +882,8 @@ const server = http.createServer(async (req, res) => {
       }
       res.writeHead(200, {
         'Content-Type': image.mimeType,
-        'Cache-Control': 'private, max-age=31536000'
+        'Cache-Control': 'private, max-age=31536000',
+        ...MEDIA_SECURITY_HEADERS
       });
       res.end(image.bytes);
       return;
@@ -1815,11 +1891,24 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  const requestPath = decodeURIComponent(requestUrl.pathname);
+  let requestPath;
+  try {
+    requestPath = decodeURIComponent(requestUrl.pathname);
+  } catch (error) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad request');
+    return;
+  }
+  if (requestPath.includes('\0')) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad request');
+    return;
+  }
   const safePath = requestPath === '/' ? '/index.html' : requestPath;
-  const filePath = path.join(distDir, safePath);
+  const resolvedDistDir = path.resolve(distDir);
+  const filePath = path.resolve(resolvedDistDir, safePath.replace(/^\/+/, ''));
 
-  if (!filePath.startsWith(distDir)) {
+  if (filePath !== resolvedDistDir && !filePath.startsWith(`${resolvedDistDir}${path.sep}`)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
@@ -1828,13 +1917,16 @@ const server = http.createServer(async (req, res) => {
   try {
     const data = await fs.readFile(filePath);
     const ext = path.extname(filePath);
-    res.writeHead(200, { 'Content-Type': mimeTypes[ext] || 'application/octet-stream' });
+    res.writeHead(200, {
+      'Content-Type': mimeTypes[ext] || 'application/octet-stream',
+      'X-Content-Type-Options': 'nosniff'
+    });
     res.end(data);
   } catch (error) {
     res.writeHead(404);
     res.end('Not found');
   }
-});
+}
 
 const port = Math.max(1, Math.min(65535, Math.trunc(Number(process.env.PORT) || 5173)));
 server.listen(port, () => {
@@ -1846,15 +1938,64 @@ server.listen(port, () => {
   }
 });
 
+let shutdownPromise = null;
+function closeTutorV2Safely() {
+  return Promise.resolve(tutorV2Service?.close()).catch((error) => {
+    console.error('[server] Tutor v2 close failed:', error?.message || error);
+  });
+}
+
 server.on('close', () => {
-  void tutorV2Service?.close();
+  if (!shutdownPromise) {
+    void closeTutorV2Safely();
+  }
 });
 
-async function readJsonBody(req) {
-  let data = '';
-  for await (const chunk of req) {
-    data += chunk;
+function shutdownServer(signal) {
+  if (shutdownPromise) {
+    return shutdownPromise;
   }
+  console.log(`[server] received ${signal}, shutting down...`);
+  shutdownPromise = (async () => {
+    const forceExitTimer = setTimeout(() => {
+      console.error('[server] forced shutdown after timeout');
+      process.exit(1);
+    }, 10000);
+    forceExitTimer.unref?.();
+    await new Promise((resolve) => {
+      server.close(() => resolve());
+    });
+    await closeTutorV2Safely();
+    clearTimeout(forceExitTimer);
+    process.exit(0);
+  })();
+  return shutdownPromise;
+}
+
+process.on('SIGTERM', () => {
+  void shutdownServer('SIGTERM');
+});
+process.on('SIGINT', () => {
+  void shutdownServer('SIGINT');
+});
+
+async function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
+  const chunks = [];
+  let totalBytes = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buffer.length;
+    if (totalBytes > maxBytes) {
+      const error = new Error('Request body too large');
+      error.status = 413;
+      throw error;
+    }
+    chunks.push(buffer);
+  }
+  if (!chunks.length) {
+    return null;
+  }
+  const data = Buffer.concat(chunks).toString('utf8');
   if (!data) {
     return null;
   }
@@ -2367,7 +2508,7 @@ async function requestOpenAiVocabResolution({
 }
 
 function sqlString(value) {
-  return `'${String(value).replace(/'/g, "''")}'`;
+  return `'${String(value).replace(/\0/g, '').replace(/'/g, "''")}'`;
 }
 
 async function runSqlite(dbPath, sql, { json = false } = {}) {
@@ -2389,6 +2530,7 @@ async function runSqliteProcess(dbPath, sql, { json = false } = {}) {
   const requestedBusyTimeoutMs = Number(process.env.SQLITE_BUSY_TIMEOUT_MS) || 8000;
   const busyTimeoutMs = Math.max(0, Math.min(requestedBusyTimeoutMs, timeoutMs - 500));
   const args = [
+    '-safe',
     '-cmd',
     `.timeout ${busyTimeoutMs}`,
     ...(json ? ['-json'] : []),
@@ -2402,10 +2544,19 @@ async function runSqliteProcess(dbPath, sql, { json = false } = {}) {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let killTimer = null;
 
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGTERM');
+      killTimer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch (error) {
+          // Process may have already exited.
+        }
+      }, 2000);
+      killTimer.unref?.();
     }, timeoutMs);
 
     child.stdout.setEncoding('utf8');
@@ -2421,12 +2572,14 @@ async function runSqliteProcess(dbPath, sql, { json = false } = {}) {
 
     child.on('error', (error) => {
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       debug('sqlite3 error', error?.message || error);
       reject(error);
     });
 
     child.on('close', (code, signal) => {
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       if (timedOut) {
         const error = new Error('sqlite3 timed out');
         error.code = 'ETIMEDOUT';
@@ -2457,6 +2610,11 @@ async function runSqliteProcess(dbPath, sql, { json = false } = {}) {
     });
 
     if (child.stdin) {
+      child.stdin.on('error', (error) => {
+        if (error?.code !== 'EPIPE') {
+          debug('sqlite3 stdin error', error?.message || error);
+        }
+      });
       child.stdin.write(sql);
       child.stdin.end();
     }
@@ -2853,9 +3011,10 @@ function normalizeWorkspaceDocumentImages(images) {
       const src = typeof image.src === 'string'
         ? image.src.trim()
         : (typeof image.dataUrl === 'string' ? image.dataUrl.trim() : '');
-      const isStoredImageSource = src.startsWith(WORKSPACE_IMAGE_PATH_PREFIX);
+      const isStoredImageSource = Boolean(parseWorkspaceImagePathname(src));
+      const isAllowedDataImage = isAllowedWorkspaceDataImageSource(src);
       if (
-        (!src.startsWith('data:image/') && !isStoredImageSource)
+        (!isAllowedDataImage && !isStoredImageSource)
         || (!isStoredImageSource && src.length > MAX_DOCUMENT_IMAGE_SOURCE_LENGTH)
       ) {
         return null;
@@ -3512,23 +3671,51 @@ function createWorkspaceImageUrl(documentId, imageId) {
   return `${WORKSPACE_IMAGE_PATH_PREFIX}${encodeURIComponent(documentId)}/${encodeURIComponent(imageId)}`;
 }
 
+function isAllowedWorkspaceDataImageSource(src) {
+  if (typeof src !== 'string') {
+    return false;
+  }
+  const match = src.trim().match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/i);
+  if (!match) {
+    return false;
+  }
+  return ALLOWED_WORKSPACE_IMAGE_MIME_TYPES.has(match[1].toLowerCase());
+}
+
 function parseWorkspaceImagePathname(pathname) {
   if (typeof pathname !== 'string' || !pathname.startsWith(WORKSPACE_IMAGE_PATH_PREFIX)) {
     return null;
   }
-  const parts = pathname
-    .slice(WORKSPACE_IMAGE_PATH_PREFIX.length)
-    .split('/')
-    .map((part) => {
-      try {
-        return decodeURIComponent(part);
-      } catch (error) {
-        return '';
-      }
-    });
+  if (pathname.includes('?') || pathname.includes('#') || pathname.includes('\0')) {
+    return null;
+  }
+  const rawParts = pathname.slice(WORKSPACE_IMAGE_PATH_PREFIX.length).split('/');
+  if (rawParts.length !== 2) {
+    return null;
+  }
+  const parts = rawParts.map((part) => {
+    try {
+      return decodeURIComponent(part);
+    } catch (error) {
+      return '';
+    }
+  });
   const documentId = (parts[0] || '').trim();
   const imageId = (parts[1] || '').trim();
-  if (!documentId || !imageId) {
+  if (
+    !documentId
+    || !imageId
+    || documentId === '.'
+    || documentId === '..'
+    || imageId === '.'
+    || imageId === '..'
+    || documentId.includes('/')
+    || documentId.includes('\\')
+    || documentId.includes('\0')
+    || imageId.includes('/')
+    || imageId.includes('\\')
+    || imageId.includes('\0')
+  ) {
     return null;
   }
   return { documentId, imageId };
@@ -3536,13 +3723,17 @@ function parseWorkspaceImagePathname(pathname) {
 
 function parseDataImageSource(src) {
   const source = typeof src === 'string' ? src.trim() : '';
-  const match = source.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s);
+  const match = source.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/is);
   if (!match) {
+    return null;
+  }
+  const mimeType = match[1].toLowerCase();
+  if (!ALLOWED_WORKSPACE_IMAGE_MIME_TYPES.has(mimeType)) {
     return null;
   }
   try {
     return {
-      mimeType: match[1],
+      mimeType,
       bytes: Buffer.from(match[2], 'base64')
     };
   } catch (error) {
@@ -3679,19 +3870,36 @@ function parseTutorAudioPathname(pathname) {
   if (typeof pathname !== 'string' || !pathname.startsWith(TUTOR_AUDIO_PATH_PREFIX)) {
     return null;
   }
-  const parts = pathname
-    .slice(TUTOR_AUDIO_PATH_PREFIX.length)
-    .split('/')
-    .map((part) => {
-      try {
-        return decodeURIComponent(part);
-      } catch (error) {
-        return '';
-      }
-    });
+  if (pathname.includes('?') || pathname.includes('#') || pathname.includes('\0')) {
+    return null;
+  }
+  const rawParts = pathname.slice(TUTOR_AUDIO_PATH_PREFIX.length).split('/');
+  if (rawParts.length !== 2) {
+    return null;
+  }
+  const parts = rawParts.map((part) => {
+    try {
+      return decodeURIComponent(part);
+    } catch (error) {
+      return '';
+    }
+  });
   const sessionId = (parts[0] || '').trim();
   const clipId = (parts[1] || '').trim();
-  if (!sessionId || !clipId) {
+  if (
+    !sessionId
+    || !clipId
+    || sessionId === '.'
+    || sessionId === '..'
+    || clipId === '.'
+    || clipId === '..'
+    || sessionId.includes('/')
+    || sessionId.includes('\\')
+    || sessionId.includes('\0')
+    || clipId.includes('/')
+    || clipId.includes('\\')
+    || clipId.includes('\0')
+  ) {
     return null;
   }
   return { sessionId, clipId };
@@ -3699,13 +3907,17 @@ function parseTutorAudioPathname(pathname) {
 
 function parseDataAudioSource(src) {
   const source = typeof src === 'string' ? src.trim() : '';
-  const match = source.match(/^data:(audio\/[a-zA-Z0-9.+-]+(?:;\s*codecs=[a-zA-Z0-9_.-]+)?);base64,(.+)$/s);
+  const match = source.match(/^data:(audio\/[a-zA-Z0-9.+-]+)(?:;\s*codecs=[a-zA-Z0-9_.-]+)?;base64,(.+)$/is);
   if (!match) {
+    return null;
+  }
+  const baseMime = match[1].toLowerCase();
+  if (!ALLOWED_AUDIO_MIME_TYPES.has(baseMime)) {
     return null;
   }
   try {
     return {
-      mimeType: match[1],
+      mimeType: baseMime,
       bytes: Buffer.from(match[2], 'base64')
     };
   } catch (error) {

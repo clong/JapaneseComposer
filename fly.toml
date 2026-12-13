@@ -6,6 +6,9 @@
 app = 'japanese-composer'
 primary_region = 'sjc'
 
+[env]
+  FORCE_SECURE_COOKIES = '1'
+
 [build]
 [http_service]
   internal_port = 5173

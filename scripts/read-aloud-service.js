@@ -5,7 +5,7 @@ import { alignSpeech, normalizeSpeech, practiceIds, validateAloudReview, audioPa
 import { trimLeadingSilence } from '../src/read-aloud-wav.js';
 
 export const ALOUD_REFERENCE_SQL = `CREATE TABLE IF NOT EXISTS reading_audio_references (cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL);`;
-const sqlString = (s) => `'${String(s).replaceAll("'", "''")}'`;
+const sqlString = (s) => `'${String(s).replace(/\0/g, '').replaceAll("'", "''")}'`;
 const hash = (s) => createHash('sha256').update(s).digest('hex');
 function withTimeout(signal, milliseconds) {
   if (!signal) return AbortSignal.timeout(milliseconds);
