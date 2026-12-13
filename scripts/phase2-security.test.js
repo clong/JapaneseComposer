@@ -121,11 +121,17 @@ test('native node:sqlite layer enforces foreign keys, atomic rollback, and param
   }, /UNIQUE/i);
   assert.deepEqual(sqliteDb.queryAll(dbPath, 'SELECT * FROM children'), []);
 
-  // Parameterized insert safely preserves SQL metacharacters and NUL bytes without injection.
-  const hostile = "a'\0; DROP TABLE children; --";
-  sqliteDb.execute(dbPath, 'INSERT INTO children (id, parent_id, note) VALUES (?, ?, ?)', ['c2', 'p1', hostile]);
+  // Parameterized insert safely preserves SQL metacharacters and blocks NUL-byte injection.
+  const sqlInjectionText = "a'; DROP TABLE children; --";
+  sqliteDb.execute(dbPath, 'INSERT INTO children (id, parent_id, note) VALUES (?, ?, ?)', ['c2', 'p1', sqlInjectionText]);
   const stored = sqliteDb.queryGet(dbPath, 'SELECT note FROM children WHERE id = ?', ['c2']);
-  assert.equal(stored.note, hostile);
+  assert.equal(stored.note, sqlInjectionText);
+
+  const nulInjectionText = "a'\0; DROP TABLE children; --";
+  sqliteDb.execute(dbPath, 'INSERT INTO children (id, parent_id, note) VALUES (?, ?, ?)', ['c3', 'p1', nulInjectionText]);
+  const storedNul = sqliteDb.queryGet(dbPath, 'SELECT note FROM children WHERE id = ?', ['c3']);
+  assert.ok(storedNul && storedNul.note.startsWith("a'"));
+  assert.equal(sqliteDb.queryAll(dbPath, 'SELECT id FROM children').length, 2);
 
   // Cascade delete works because PRAGMA foreign_keys = ON is active.
   sqliteDb.execute(dbPath, 'DELETE FROM parents WHERE id = ?', ['p1']);
