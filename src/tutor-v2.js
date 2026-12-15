@@ -642,7 +642,8 @@ function findActivityIndexByPhase(blueprint, phase, afterIndex = -1) {
 }
 
 function isDiagnosticBlueprint(blueprint) {
-  return blueprint?.mission?.id?.startsWith('diagnostic_');
+  const missionId = blueprint?.mission?.id || '';
+  return missionId.startsWith('diagnostic_') || missionId.startsWith('benchmark_');
 }
 
 function nextDiagnosticActivityIndex(blueprint, startIndex, state) {

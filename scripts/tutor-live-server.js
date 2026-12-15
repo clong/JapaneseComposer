@@ -202,6 +202,12 @@ export function createTutorLiveAudioBuffer({ maxBytes = 28 * 1024 * 1024, now = 
       header.write('data', 36); header.writeUInt32LE(pcm.length, 40);
       return Buffer.concat([header, pcm]);
     },
-    clear() { streams.user.length = 0; streams.assistant.length = 0; }
+    clear() {
+      streams.user.length = 0;
+      streams.assistant.length = 0;
+      totals.user = 0;
+      totals.assistant = 0;
+      inputEnd = null;
+    }
   };
 }

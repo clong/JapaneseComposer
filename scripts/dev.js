@@ -19,15 +19,11 @@ import {
   transaction
 } from './sqlite-db.js';
 import { englishLookupQuery } from '../src/dictionary-query.js';
-import { createEnglishDictionarySearch } from './english-dictionary.js';
+import { isJmDictSqliteCurrent, openJmDictSqlite } from './jmdict-sqlite.js';
 import {
   ASK_SYSTEM_PROMPT,
   PROOFREAD_SYSTEM_PROMPT,
   SYNTHETIC_DOCUMENT_SYSTEM_PROMPT,
-  TUTOR_LESSON_PLAN_SYSTEM_PROMPT,
-  TUTOR_REALTIME_SESSION_INSTRUCTIONS,
-  TUTOR_SESSION_SUMMARY_SYSTEM_PROMPT,
-  TUTOR_TURN_FEEDBACK_SYSTEM_PROMPT,
   VOCAB_RESOLUTION_SYSTEM_PROMPT
 } from './openai-prompts.js';
 import {
@@ -39,17 +35,9 @@ import {
   resolveSelectionVocabEntry
 } from './vocab-resolver.js';
 import {
-  extractJsonObject,
   normalizeTutorAudioClips,
-  normalizeTutorLessonPlan,
   normalizeTutorProfile,
-  normalizeTutorSessionSummary,
   normalizeTutorSessions,
-  normalizeTutorFeedback,
-  normalizeTutorSpeechRate,
-  normalizeTutorTranscriptionLanguage,
-  normalizeTutorVoice,
-  normalizeTutorVocabularyLevel,
   pruneTutorStorage,
   TUTOR_STORAGE_LIMITS
 } from '../src/tutor-utils.js';
@@ -67,13 +55,17 @@ const dataDir = path.join(root, 'data');
 const localRawDictionaryPath = process.env.JMDICT_PATH || path.join(dataDir, 'JMdict_e');
 const localEntriesPath = process.env.JMDICT_ENTRIES_PATH || path.join(dataDir, 'jmdict-entries.json');
 const localIndexPath = process.env.JMDICT_INDEX_PATH || path.join(dataDir, 'jmdict-index.json');
+const localDictionaryDbPath = process.env.JMDICT_DB_PATH || path.join(path.dirname(localEntriesPath), 'jmdict.sqlite');
 const jmdictDownloadUrl = process.env.JMDICT_DOWNLOAD_URL || 'https://ftp.edrdg.org/pub/Nihongo/JMdict_e.gz';
 const vocabDbPath = process.env.VOCAB_DB_PATH || path.join(dataDir, 'vocab.sqlite');
 const workspaceDbPath = process.env.WORKSPACE_DB_PATH || path.join(dataDir, 'workspace.sqlite');
 const tutorV2AudioDirectory = process.env.TUTOR_AUDIO_DIR || path.join(dataDir, 'tutor-audio-v2');
 const DEFAULT_OPENAI_MODEL = 'gpt-4.1';
-const DEFAULT_OPENAI_REALTIME_MODEL = 'gpt-realtime-2';
 const DEFAULT_OPENAI_REALTIME_VOICE = 'marin';
+const MAX_LOOKUP_CACHE_ENTRIES = 2000;
+const MAX_TRANSLATION_CACHE_ENTRIES = 1000;
+const MAX_LOCAL_LOOKUP_CACHE_ENTRIES = 2000;
+const MAX_AUTH_AUDIT_ENTRIES = 1000;
 
 const SYNTHETIC_DIFFICULTIES = ['N5', 'N4', 'N3', 'N2', 'N1'];
 const SYNTHETIC_CATEGORIES = [
@@ -413,7 +405,7 @@ function auditAuthEvent({ ok, reason, username, req }) {
     if (now - lastLog < AUTH_AUDIT_THROTTLE_MS) {
       return;
     }
-    authAuditEventLogState.set(throttleKey, now);
+    setBoundedMapEntry(authAuditEventLogState, throttleKey, now, MAX_AUTH_AUDIT_ENTRIES);
   }
 
   const timestamp = new Date().toISOString();
@@ -536,9 +528,8 @@ try {
   console.error('Failed to auto-fix local JMdict files:', error?.message || error);
 }
 const localDictionary = await loadLocalDictionary();
-const lookupEnglishDictionary = localDictionary ? createEnglishDictionarySearch(localDictionary.entries) : null;
 const localLookupCache = new Map();
-debug(localDictionary ? 'Local dictionary loaded.' : 'Local dictionary not found.');
+debug(localDictionary ? 'Local dictionary loaded (SQLite).' : 'Local dictionary not found.');
 
 const shouldBuildOnStart = process.env.BUILD_ON_START === '1'
   || (process.env.NODE_ENV !== 'production' && process.env.BUILD_ON_START !== '0')
@@ -558,6 +549,21 @@ function logLookupDebug(stage, details = {}) {
   console.log(`[lookup] ${stage}`, payload);
 }
 
+function setBoundedMapEntry(cache, key, value, maxEntries) {
+  if (!key) {
+    return;
+  }
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  cache.set(key, value);
+  while (cache.size > maxEntries) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
+
 function getTimedCacheEntry(cache, key) {
   if (!key || !cache.has(key)) {
     return null;
@@ -567,17 +573,20 @@ function getTimedCacheEntry(cache, key) {
     cache.delete(key);
     return null;
   }
+  // Refresh recency for LRU eviction.
+  cache.delete(key);
+  cache.set(key, entry);
   return entry;
 }
 
-function setTimedCacheEntry(cache, key, value, ttlMs) {
+function setTimedCacheEntry(cache, key, value, ttlMs, maxEntries = MAX_LOOKUP_CACHE_ENTRIES) {
   if (!key) {
     return;
   }
-  cache.set(key, {
+  setBoundedMapEntry(cache, key, {
     ...value,
     expiresAt: Date.now() + ttlMs
-  });
+  }, maxEntries);
 }
 
 function cacheAndWriteEmptyLookup(res, normalizedKeyword, status, reason) {
@@ -1535,259 +1544,12 @@ async function handleHttpRequest(req, res) {
       };
       setTimedCacheEntry(translationResponseCache, cacheKey, {
         body: responseBody
-      }, TRANSLATION_CACHE_TTL_MS);
+      }, TRANSLATION_CACHE_TTL_MS, MAX_TRANSLATION_CACHE_ENTRIES);
       writeJson(res, 200, responseBody);
       return;
     } catch (error) {
       const statusCode = ['AbortError', 'TimeoutError'].includes(error?.name) ? 504 : 502;
       writeJson(res, statusCode, { error: 'Translation failed' });
-      return;
-    }
-  }
-  if (requestUrl.pathname === '/api/tutor/realtime-token') {
-    if (req.method !== 'POST') {
-      writeJson(res, 405, { error: 'Method not allowed' });
-      return;
-    }
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
-      writeJson(res, 501, { error: 'Missing OPENAI_API_KEY' });
-      return;
-    }
-    const body = await readJsonBody(req);
-    const model = process.env.OPENAI_REALTIME_MODEL || DEFAULT_OPENAI_REALTIME_MODEL;
-    const voice = normalizeTutorVoice(body?.voice || process.env.OPENAI_REALTIME_VOICE || DEFAULT_OPENAI_REALTIME_VOICE);
-    const speechRate = normalizeTutorSpeechRate(body?.speechRate);
-    const transcriptionLanguage = normalizeTutorTranscriptionLanguage(body?.transcriptionLanguage);
-    const vocabularyLevel = normalizeTutorVocabularyLevel(body?.vocabularyLevel || body?.profile?.vocabularyLevel);
-    let user = null;
-    if (workspaceDbReady) {
-      try {
-        user = await readSessionUserFromRequest(workspaceDbPath, req);
-      } catch (error) {
-        user = null;
-      }
-    }
-    const safetySeed = user?.id || getClientIp(req) || 'local-user';
-    const safetyIdentifier = createHash('sha256').update(String(safetySeed)).digest('hex');
-    const instructions = buildTutorRealtimeInstructions({
-      topic: typeof body?.topic === 'string' ? body.topic : '',
-      lessonPlan: body?.lessonPlan || null,
-      profile: body?.profile || null,
-      speechRate,
-      vocabularyLevel
-    });
-
-    if (!enforceRateLimit(req, res, 'tutor-realtime-token', user?.id || getClientIp(req), 10, 60000)) {
-      return;
-    }
-    try {
-      const tokenResponse = await fetchWithTimeout('https://api.openai.com/v1/realtime/client_secrets', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-          'OpenAI-Safety-Identifier': safetyIdentifier
-        },
-        body: JSON.stringify({
-          session: {
-            type: 'realtime',
-            model,
-            instructions,
-            max_output_tokens: 900,
-            audio: {
-              input: {
-                transcription: {
-                  model: 'gpt-realtime-whisper',
-                  language: transcriptionLanguage
-                },
-                turn_detection: {
-                  type: 'semantic_vad',
-                  eagerness: 'low',
-                  create_response: true,
-                  interrupt_response: false
-                }
-              },
-              output: {
-                voice,
-                speed: speechRate
-              }
-            }
-          }
-        })
-      }, OPENAI_REQUEST_TIMEOUT_MS);
-      const tokenData = await safeParseJson(tokenResponse);
-      if (!tokenResponse.ok) {
-        writeJson(res, tokenResponse.status, { error: tokenData?.error?.message || 'Realtime token failed' });
-        return;
-      }
-      const value = tokenData?.value
-        || tokenData?.client_secret?.value
-        || tokenData?.client_secret
-        || '';
-      if (!value || typeof value !== 'string') {
-        writeJson(res, 502, { error: 'Realtime token failed' });
-        return;
-      }
-      const rawExpiresAt = Number(tokenData?.expires_at || tokenData?.client_secret?.expires_at);
-      const expiresAt = Number.isFinite(rawExpiresAt)
-        ? (rawExpiresAt > 1000000000000 ? Math.trunc(rawExpiresAt) : Math.trunc(rawExpiresAt * 1000))
-        : null;
-      writeJson(res, 200, {
-        value,
-        expiresAt,
-        model,
-        voice,
-        speechRate,
-        transcriptionLanguage,
-        vocabularyLevel
-      }, {
-        'Cache-Control': 'no-store, no-cache, must-revalidate',
-        Pragma: 'no-cache'
-      });
-      return;
-    } catch (error) {
-      writeJson(res, 502, { error: 'Realtime token failed' });
-      return;
-    }
-  }
-  if (requestUrl.pathname === '/api/tutor/lesson-plan') {
-    if (req.method !== 'POST') {
-      writeJson(res, 405, { error: 'Method not allowed' });
-      return;
-    }
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
-      writeJson(res, 501, { error: 'Missing OPENAI_API_KEY' });
-      return;
-    }
-    const body = await readJsonBody(req);
-    const topic = typeof body?.topic === 'string' ? body.topic.trim().slice(0, 200) : '';
-    const vocabularyLevel = normalizeTutorVocabularyLevel(body?.vocabularyLevel || body?.profile?.vocabularyLevel);
-    const model = process.env.OPENAI_TUTOR_REVIEW_MODEL || process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL;
-    try {
-      const parsed = await requestOpenAiJson({
-        apiKey,
-        model,
-        instructions: TUTOR_LESSON_PLAN_SYSTEM_PROMPT,
-        input: [
-          `Requested topic: ${topic || 'open conversation'}`,
-          `Vocabulary baseline: ${describeTutorVocabularyLevel(vocabularyLevel)}. Keep lesson target vocabulary at or below this ceiling.`,
-          `Learner profile: ${JSON.stringify(normalizeTutorProfile({
-            ...(body?.profile && typeof body.profile === 'object' ? body.profile : {}),
-            vocabularyLevel
-          }))}`
-        ].join('\n\n'),
-        maxOutputTokens: 900
-      });
-      const lessonPlan = normalizeTutorLessonPlan({
-        ...parsed,
-        topic: parsed.topic || topic,
-        estimatedLevel: parsed.estimatedLevel || vocabularyLevel
-      });
-      if (!lessonPlan) {
-        writeJson(res, 502, { error: 'Lesson plan failed' });
-        return;
-      }
-      writeJson(res, 200, { lessonPlan, model });
-      return;
-    } catch (error) {
-      const statusCode = Number.isFinite(error?.status) ? Math.trunc(error.status) : 502;
-      writeJson(res, statusCode, { error: error?.message || 'Lesson plan failed' });
-      return;
-    }
-  }
-  if (requestUrl.pathname === '/api/tutor/turn-feedback') {
-    if (req.method !== 'POST') {
-      writeJson(res, 405, { error: 'Method not allowed' });
-      return;
-    }
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
-      writeJson(res, 501, { error: 'Missing OPENAI_API_KEY' });
-      return;
-    }
-    const body = await readJsonBody(req);
-    const transcript = typeof body?.transcript === 'string' ? body.transcript.trim().slice(0, 12000) : '';
-    const vocabularyLevel = normalizeTutorVocabularyLevel(body?.vocabularyLevel || body?.profile?.vocabularyLevel);
-    if (!transcript) {
-      writeJson(res, 400, { error: 'Missing transcript' });
-      return;
-    }
-    const model = process.env.OPENAI_TUTOR_REVIEW_MODEL || process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL;
-    try {
-      const parsed = await requestOpenAiJson({
-        apiKey,
-        model,
-        instructions: TUTOR_TURN_FEEDBACK_SYSTEM_PROMPT,
-        input: [
-          `Learner turn transcript:\n${transcript}`,
-          buildTutorContext({
-            topic: typeof body?.topic === 'string' ? body.topic : '',
-            lessonPlan: body?.lessonPlan || null,
-            profile: body?.profile || null,
-            vocabularyLevel
-          }),
-          `Recent turns: ${JSON.stringify(normalizeTutorSessions([{ id: 'recent', turns: body?.recentTurns || [] }])[0]?.turns || [])}`
-        ].join('\n\n'),
-        maxOutputTokens: 450
-      });
-      const feedback = normalizeTutorFeedback(parsed);
-      if (!feedback) {
-        writeJson(res, 502, { error: 'Feedback failed' });
-        return;
-      }
-      writeJson(res, 200, { feedback, model });
-      return;
-    } catch (error) {
-      const statusCode = Number.isFinite(error?.status) ? Math.trunc(error.status) : 502;
-      writeJson(res, statusCode, { error: error?.message || 'Feedback failed' });
-      return;
-    }
-  }
-  if (requestUrl.pathname === '/api/tutor/session-summary') {
-    if (req.method !== 'POST') {
-      writeJson(res, 405, { error: 'Method not allowed' });
-      return;
-    }
-    const apiKey = process.env.OPENAI_API_KEY;
-    if (!apiKey) {
-      writeJson(res, 501, { error: 'Missing OPENAI_API_KEY' });
-      return;
-    }
-    const body = await readJsonBody(req);
-    const session = normalizeTutorSessions([body?.session || {}])[0];
-    const vocabularyLevel = normalizeTutorVocabularyLevel(body?.vocabularyLevel || body?.profile?.vocabularyLevel || session?.vocabularyLevel);
-    if (!session || !session.turns.length) {
-      writeJson(res, 400, { error: 'Missing session turns' });
-      return;
-    }
-    const model = process.env.OPENAI_TUTOR_REVIEW_MODEL || process.env.OPENAI_MODEL || DEFAULT_OPENAI_MODEL;
-    try {
-      const parsed = await requestOpenAiJson({
-        apiKey,
-        model,
-        instructions: TUTOR_SESSION_SUMMARY_SYSTEM_PROMPT,
-        input: [
-          `Completed session: ${JSON.stringify(session)}`,
-          `Vocabulary baseline used: ${describeTutorVocabularyLevel(vocabularyLevel)}`,
-          `Existing learner profile: ${JSON.stringify(normalizeTutorProfile({
-            ...(body?.profile && typeof body.profile === 'object' ? body.profile : {}),
-            vocabularyLevel
-          }))}`
-        ].join('\n\n'),
-        maxOutputTokens: 900
-      });
-      const summary = normalizeTutorSessionSummary(parsed);
-      if (!summary) {
-        writeJson(res, 502, { error: 'Summary failed' });
-        return;
-      }
-      writeJson(res, 200, { summary, profile: summary.profileUpdate, model });
-      return;
-    } catch (error) {
-      const statusCode = Number.isFinite(error?.status) ? Math.trunc(error.status) : 502;
-      writeJson(res, statusCode, { error: error?.message || 'Summary failed' });
       return;
     }
   }
@@ -2123,6 +1885,7 @@ function shutdownServer(signal) {
       server.close(() => resolve());
     });
     await closeTutorV2Safely();
+    localDictionary?.close?.();
     closeAllDatabases();
     clearTimeout(forceExitTimer);
     process.exit(0);
@@ -2519,102 +2282,6 @@ function extractOpenAiText(payload) {
     });
   });
   return parts.join('\n').trim();
-}
-
-function describeTutorSpeechRate(value) {
-  const speechRate = normalizeTutorSpeechRate(value);
-  if (speechRate < 0.85) {
-    return `${speechRate.toFixed(2)}x, speak slowly and clearly`;
-  }
-  if (speechRate > 1.15) {
-    return `${speechRate.toFixed(2)}x, keep articulation clear while speaking faster`;
-  }
-  return `${speechRate.toFixed(2)}x, natural speed`;
-}
-
-function describeTutorVocabularyLevel(value) {
-  const vocabularyLevel = normalizeTutorVocabularyLevel(value);
-  const descriptions = {
-    N5: 'basic beginner vocabulary only; avoid advanced nouns, idioms, abstract phrases, and long compounds',
-    N4: 'upper beginner vocabulary; keep words common and concrete',
-    N3: 'lower intermediate vocabulary; introduce only one mildly challenging word at a time',
-    N2: 'upper intermediate vocabulary; avoid specialized or literary words unless requested',
-    N1: 'advanced vocabulary is allowed, but keep explanations concise'
-  };
-  return `${vocabularyLevel}, ${descriptions[vocabularyLevel]}`;
-}
-
-function buildTutorContext({
-  topic = '',
-  lessonPlan = null,
-  profile = null,
-  speechRate = 1,
-  vocabularyLevel = null
-} = {}) {
-  const normalizedProfile = normalizeTutorProfile({
-    ...(profile && typeof profile === 'object' ? profile : {}),
-    vocabularyLevel: vocabularyLevel || profile?.vocabularyLevel
-  });
-  const normalizedLessonPlan = normalizeTutorLessonPlan(lessonPlan || {});
-  const normalizedVocabularyLevel = normalizeTutorVocabularyLevel(vocabularyLevel || normalizedProfile.vocabularyLevel);
-  const lines = [
-    `Topic: ${typeof topic === 'string' && topic.trim() ? topic.trim().slice(0, 200) : 'open conversation'}`,
-    `Learner profile: ${JSON.stringify(normalizedProfile)}`,
-    `Vocabulary baseline: ${describeTutorVocabularyLevel(normalizedVocabularyLevel)}. Treat this as a hard ceiling unless the learner explicitly asks for harder Japanese.`,
-    `Speech rate preference: ${describeTutorSpeechRate(speechRate)}`
-  ];
-  if (normalizedLessonPlan) {
-    lines.push(`Lesson plan: ${JSON.stringify(normalizedLessonPlan)}`);
-  }
-  return lines.join('\n');
-}
-
-function buildTutorRealtimeInstructions({
-  topic = '',
-  lessonPlan = null,
-  profile = null,
-  speechRate = 1,
-  vocabularyLevel = null
-} = {}) {
-  return [
-    TUTOR_REALTIME_SESSION_INSTRUCTIONS,
-    '',
-    'Current session context:',
-    buildTutorContext({ topic, lessonPlan, profile, speechRate, vocabularyLevel })
-  ].join('\n');
-}
-
-async function requestOpenAiJson({
-  apiKey,
-  model,
-  instructions,
-  input,
-  maxOutputTokens = 900
-}) {
-  const response = await fetchWithTimeout('https://api.openai.com/v1/responses', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`
-    },
-    body: JSON.stringify({
-      model,
-      store: false,
-      max_output_tokens: maxOutputTokens,
-      instructions,
-      input
-    })
-  }, OPENAI_REQUEST_TIMEOUT_MS);
-  const data = await safeParseJson(response);
-  if (!response.ok) {
-    throw createHttpError(response.status, data?.error?.message || 'OpenAI request failed');
-  }
-  const output = extractOpenAiText(data);
-  const parsed = extractJsonObject(output);
-  if (!parsed) {
-    throw createHttpError(502, 'OpenAI returned invalid JSON');
-  }
-  return parsed;
 }
 
 async function requestOpenAiVocabResolution({
@@ -4594,36 +4261,57 @@ async function writeVocabState(dbPath, userId = 'local', items = []) {
   });
 }
 
-async function loadLocalDictionary() {
+async function jsonEntriesNeedEverydayRefresh(entriesPath) {
+  let handle = null;
   try {
-    const [entriesRaw, indexRaw] = await Promise.all([
-      fs.readFile(localEntriesPath, 'utf8'),
-      fs.readFile(localIndexPath, 'utf8')
-    ]);
-    let entries = JSON.parse(entriesRaw);
-    let index = JSON.parse(indexRaw);
-    if (typeof Object.values(entries)[0]?.everyday !== 'boolean' && await pathExists(localRawDictionaryPath)) {
-      try {
-        console.log('Refreshing local dictionary metadata for English lookup…');
-        await runNodeScript(path.join(__dirname, 'jmdict-build.js'), {
-          JMDICT_PATH: localRawDictionaryPath, JMDICT_ENTRIES_PATH: localEntriesPath, JMDICT_INDEX_PATH: localIndexPath
-        });
-        entries = JSON.parse(await fs.readFile(localEntriesPath, 'utf8'));
-        index = JSON.parse(await fs.readFile(localIndexPath, 'utf8'));
-      } catch {
-        console.warn('Could not refresh dictionary word-frequency metadata; using the existing entries.');
-      }
-    }
-    const keys = Object.keys(index);
-    return { entries, index, keys };
-  } catch (error) {
-    return null;
+    handle = await fs.open(entriesPath, 'r');
+    const buffer = Buffer.alloc(1024);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    const head = buffer.subarray(0, bytesRead).toString('utf8');
+    return Boolean(head.trim()) && !head.includes('"everyday":');
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 
-const japaneseCharRange =
-  '\u3005\u3006\u3007\u303b\u3040-\u309f\u30a0-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9d';
-const japaneseEdgeRegex = new RegExp(`^[^${japaneseCharRange}]+|[^${japaneseCharRange}]+$`, 'g');
+async function loadLocalDictionary() {
+  try {
+    const dbCurrent = await isJmDictSqliteCurrent(localDictionaryDbPath, localEntriesPath, localIndexPath, localRawDictionaryPath);
+    if (!dbCurrent) {
+      const hasJsonSources = (await pathExists(localEntriesPath)) && (await pathExists(localIndexPath));
+      if (!hasJsonSources) {
+        return openJmDictSqlite(localDictionaryDbPath);
+      }
+      if (await jsonEntriesNeedEverydayRefresh(localEntriesPath) && await pathExists(localRawDictionaryPath)) {
+        try {
+          console.log('Refreshing local dictionary metadata for English lookup…');
+          await runNodeScript(path.join(__dirname, 'jmdict-build.js'), {
+            JMDICT_PATH: localRawDictionaryPath,
+            JMDICT_ENTRIES_PATH: localEntriesPath,
+            JMDICT_INDEX_PATH: localIndexPath
+          });
+        } catch {
+          console.warn('Could not refresh dictionary word-frequency metadata; using the existing entries.');
+        }
+      }
+      // Build SQLite dictionary in a short-lived child process so 53 MB JSON never enters server heap.
+      const buildResult = await runNodeScript(path.join(__dirname, 'jmdict-sqlite-build.js'), {
+        JMDICT_ENTRIES_PATH: localEntriesPath,
+        JMDICT_INDEX_PATH: localIndexPath,
+        JMDICT_DB_PATH: localDictionaryDbPath
+      });
+      if (buildResult.stdout.trim()) {
+        console.log(buildResult.stdout.trim());
+      }
+    }
+    return openJmDictSqlite(localDictionaryDbPath);
+  } catch (error) {
+    console.warn('Failed to initialize SQLite JMdict dictionary:', error?.message || error);
+    return null;
+  }
+}
 
 function normalizeKeyword(keyword) {
   return englishLookupQuery(keyword) || normalizeLookupText(keyword);
@@ -4638,34 +4326,22 @@ function lookupLocalDictionary(keyword) {
     return [];
   }
   if (localLookupCache.has(normalized)) {
-    return localLookupCache.get(normalized);
+    const cached = localLookupCache.get(normalized);
+    localLookupCache.delete(normalized);
+    localLookupCache.set(normalized, cached);
+    return cached;
   }
 
   const english = englishLookupQuery(normalized);
-  let entryIds = localDictionary.index[normalized];
-  if (!english && !entryIds && normalized.length > 1) {
-    const results = new Set();
-    for (const key of localDictionary.keys) {
-      if (key.startsWith(normalized)) {
-        const ids = localDictionary.index[key] || [];
-        ids.forEach((id) => results.add(id));
-      }
-      if (results.size >= 25) {
-        break;
-      }
-    }
-    entryIds = Array.from(results);
-  }
-
   const entries = english
-    ? lookupEnglishDictionary(english)
-    : (entryIds || []).map((id) => localDictionary.entries[id]).filter(Boolean);
+    ? localDictionary.lookupEnglish(english, 25)
+    : localDictionary.lookupJapanese(normalized, 25);
   const data = entries.map((entry) => ({
     japanese: buildJapaneseForms(entry),
     senses: [{ english_definitions: entry.glosses || [] }]
   }));
 
-  localLookupCache.set(normalized, data);
+  setBoundedMapEntry(localLookupCache, normalized, data, MAX_LOCAL_LOOKUP_CACHE_ENTRIES);
   return data;
 }
 

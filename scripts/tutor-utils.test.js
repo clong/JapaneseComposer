@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  attachTutorSessionAudio,
+  cacheUploadedTutorSession,
   extractJsonObject,
   isLikelyTutorPlaybackEcho,
   isTutorTranscriptLanguageAllowed,
@@ -14,8 +16,35 @@ import {
   normalizeTutorVoice,
   normalizeTutorVocabularyLevel,
   pruneTutorStorage,
-  resolveTutorAssistantTurnId
+  resolveTutorAssistantTurnId,
+  TUTOR_STORAGE_LIMITS
 } from '../src/tutor-utils.js';
+
+test('uploaded clips follow bounded v2 history while local recordings remain available', () => {
+  const local = { id: 'local', sessionId: 'guest', src: 'idb://guest/local' };
+  let state = { v2Sessions: [], audioClips: [local] };
+  for (let i = 0; i <= TUTOR_STORAGE_LIMITS.maxSessions; i++) {
+    const id = 'session_' + i;
+    const clip = { id, sessionId: id, turnId: 'turn', speaker: 'user', src: '/api/tutor/v2/audio/' + id };
+    state = cacheUploadedTutorSession({ id }, state.v2Sessions, [clip, ...state.audioClips]);
+    assert.deepEqual(state.audioClips, [local]);
+    assert.equal(state.v2Sessions[0].audioClips[0].id, id);
+  }
+  assert.equal(state.v2Sessions.length, TUTOR_STORAGE_LIMITS.maxSessions);
+  assert.ok(!state.v2Sessions.some(session => session.id === 'session_0'));
+});
+
+test('late response audio is linked once even when a response has multiple caption items', () => {
+  const turns = [
+    { id: 'first', responseId: 'response' },
+    { id: 'second', responseId: 'response' }
+  ];
+  const linked = attachTutorSessionAudio(turns, [
+    { id: 'full', turnId: 'response' },
+    { id: 'part', turnId: 'second' }
+  ]);
+  assert.deepEqual(linked.map(turn => turn.audioClipIds), [['full'], ['part']]);
+});
 
 test('assistant item IDs keep multiple spoken messages in one response distinct', () => {
   assert.equal(resolveTutorAssistantTurnId({

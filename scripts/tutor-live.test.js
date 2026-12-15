@@ -420,7 +420,14 @@ test('Live migration deletes captions with the session and drains usage writes o
     sockets[0].emit('message', JSON.stringify(fragment('user', 'u1', 'こんにちは。', 0, 1000)));
     sockets[0].emit('message', JSON.stringify(fragment('assistant', 'a1', 'こんにちは。', 0, 1000)));
     sockets[0].emit('message', JSON.stringify({ type: 'session.closed', usage: { seconds: 2 } }));
-    await request(`/api/tutor/v2/sessions/${id}/end`, 'POST');
+    const ended = await request(`/api/tutor/v2/sessions/${id}/end`, 'POST');
+    const clipIds = response => response.body.session.audioClips.map(clip => clip.id).sort();
+    assert.equal(clipIds(ended).length, 2);
+    const reopened = await request(`/api/tutor/v2/sessions/${id}`, 'GET');
+    assert.deepEqual(clipIds(reopened), clipIds(ended));
+    assert.deepEqual(reopened.body.session.turns.flatMap(turn => turn.audioClipIds).sort(), clipIds(ended));
+    assert.deepEqual(clipIds(await request(`/api/tutor/v2/sessions/${id}/end`, 'POST')), clipIds(ended));
+    assert.equal(service.getActiveControllerCount(), 0);
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM user_tutor_live_fragments').get().n, 2);
     const history = await request('/api/tutor/v2/sessions', 'GET');
     assert.equal(history.body.sessions[0].audioClips.length, 2);

@@ -61,6 +61,8 @@ test('server lookup and translation requests are cached and bounded', async () =
 
   assert.match(source, /const lookupResponseCache = new Map\(\);/);
   assert.match(source, /const translationResponseCache = new Map\(\);/);
+  assert.match(source, /function setBoundedMapEntry\(/);
+  assert.match(source, /openJmDictSqlite/);
   assert.match(source, /const JISHO_LOOKUP_TIMEOUT_MS = 2500;/);
   assert.match(source, /const JISHO_LOOKUP_CONCURRENCY_LIMIT = 2;/);
   assert.match(source, /const JISHO_UPSTREAM_COOLDOWN_MS = 15000;/);
@@ -95,15 +97,15 @@ test('tutor realtime and persistence use server-owned tokens and audio tables', 
   const v2ServerSource = await readSource('scripts/tutor-v2-server.js');
   const transportSource = await readSource('src/tutor-v2-transport.js');
 
-  assert.match(appSource, /const TUTOR_REALTIME_TOKEN_ENDPOINT = '\/api\/tutor\/realtime-token';/);
-  assert.match(appSource, /fetch\('https:\/\/api\.openai\.com\/v1\/realtime\/calls'/);
+  assert.doesNotMatch(appSource, /TUTOR_REALTIME_TOKEN_ENDPOINT/);
+  assert.doesNotMatch(appSource, /fetch\('https:\/\/api\.openai\.com\/v1\/realtime\/calls'/);
   assert.match(appSource, /type: 'session\.update'/);
   assert.match(appSource, /speed: speechRate/);
   assert.match(appSource, /voice: tutorState\.voice/);
   assert.match(appSource, /normalizeTutorVoice/);
   assert.match(appSource, /TUTOR_VOICES/);
   assert.match(appSource, /isTutorVoiceLocked/);
-  assert.match(appSource, /transcriptionLanguage: tutorState\.transcriptionLanguage/);
+  assert.match(appSource, /transcriptionMode: normalizeTutorV2TranscriptionMode\(tutorState\.transcriptionLanguage\)/);
   assert.match(appSource, /language/);
   assert.match(appSource, /vocabularyLevel: tutorState\.vocabularyLevel/);
   assert.match(appSource, /TUTOR_RESPONSE_WATCHDOG_MS = 7000/);
@@ -145,17 +147,8 @@ test('tutor realtime and persistence use server-owned tokens and audio tables', 
   assert.match(transportSource, /connectTutorV2Sdp/);
   assert.doesNotMatch(transportSource, /Authorization/);
 
-  assert.match(serverSource, /requestUrl\.pathname === '\/api\/tutor\/realtime-token'/);
-  assert.match(serverSource, /https:\/\/api\.openai\.com\/v1\/realtime\/client_secrets/);
-  assert.match(serverSource, /max_output_tokens: 900/);
-  assert.match(serverSource, /interrupt_response: false/);
-  assert.match(serverSource, /normalizeTutorVoice/);
-  assert.match(serverSource, /voice,/);
-  assert.match(serverSource, /normalizeTutorTranscriptionLanguage/);
-  assert.match(serverSource, /language: transcriptionLanguage/);
-  assert.match(serverSource, /speed: speechRate/);
-  assert.match(serverSource, /Vocabulary baseline:/);
-  assert.match(serverSource, /describeTutorVocabularyLevel/);
+  assert.doesNotMatch(serverSource, /requestUrl\.pathname === '\/api\/tutor\/realtime-token'/);
+  assert.doesNotMatch(serverSource, /https:\/\/api\.openai\.com\/v1\/realtime\/client_secrets/);
   assert.match(serverSource, /CREATE TABLE IF NOT EXISTS user_tutor_sessions/);
   assert.match(serverSource, /CREATE TABLE IF NOT EXISTS user_tutor_audio/);
   assert.match(serverSource, /TUTOR_AUDIO_PATH_PREFIX = '\/api\/tutor-audio\/';/);

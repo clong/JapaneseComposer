@@ -54,6 +54,7 @@ import {
   normalizeTutorTranscriptionLanguage,
   normalizeTutorVoice,
   normalizeTutorVocabularyLevel,
+  attachTutorSessionAudio,
   resolveTutorAssistantTurnId
 } from '../src/tutor-utils.js';
 
@@ -648,6 +649,7 @@ export function createTutorV2Service({
   const controllers = new Map();
   const reassessments = new Map();
   const backgroundTasks = new Set();
+  const IDLE_CONTROLLER_TTL_MS = 15 * 60 * 1000;
   let closing = false;
   const learningStore = createTutorLearningStore({ quote: sqlString,
     query: async sql => parseSqliteJson(await runSqlite(workspaceDbPath, sql, { json: true })),
@@ -655,6 +657,30 @@ export function createTutorV2Service({
   const configuredDefaultVoice = normalizeTutorVoice(defaultVoice);
   const boundedAudioMaxBytes = Math.max(1024 * 1024, Number(audioMaxBytes) || (60 * 1024 * 1024));
   let lastPruneAt = 0;
+
+  function evictIdleControllers(now = Date.now()) {
+    const openState = WebSocketImpl?.OPEN ?? 1;
+    for (const [key, controller] of controllers.entries()) {
+      const wsOpen = controller.ws?.readyState === openState;
+      const lastActivity = Math.max(controller.lastReadAt || 0, controller.updatedAt || 0);
+      const isInactive = controller.status !== 'active';
+      const isAbandoned = !wsOpen && (now - lastActivity > IDLE_CONTROLLER_TTL_MS);
+      if (!isInactive && !isAbandoned) continue;
+      clearSidebandRetry(controller);
+      controller.liveDirector?.cancel?.();
+      controller.liveDirector = null;
+      controller.liveAudio?.clear?.();
+      controller.liveAudio = null;
+      if (controller.ws) {
+        try { controller.ws.close(); } catch {}
+        controller.ws = null;
+      }
+      controllers.delete(key);
+    }
+  }
+
+  const idleControllerSweepTimer = setInterval(() => evictIdleControllers(), 2 * 60 * 1000);
+  idleControllerSweepTimer.unref?.();
 
   function runBackground(promise, label) {
     const task = Promise.resolve(promise).catch((error) => {
@@ -1313,7 +1339,11 @@ export function createTutorV2Service({
       userSpeechWindows: new Map(),
       lastReadAt: Date.now()
     };
-    controllers.set(key, controller);
+    if (controller.status === 'active') {
+      controllers.set(key, controller);
+    } else {
+      controller.liveAudioClips = await readSessionAudio(userId, sessionId);
+    }
     return controller;
   }
 
@@ -1337,6 +1367,7 @@ export function createTutorV2Service({
 
   async function requestStructured({ name, schema, instructions, input, maxOutputTokens = 1200, timeoutMs = 20000 }) {
     if (!apiKey) throw new Error('Missing OPENAI_API_KEY');
+    const supportsReasoning = /^(?:gpt-5|o1|o3|o4)/i.test(String(reasoningModel || ''));
     const response = await fetchImpl('https://api.openai.com/v1/responses', {
       method: 'POST',
       signal: AbortSignal.timeout(timeoutMs),
@@ -1347,7 +1378,7 @@ export function createTutorV2Service({
       body: JSON.stringify({
         model: reasoningModel,
         store: false,
-        reasoning: { effort: 'low' },
+        ...(supportsReasoning ? { reasoning: { effort: 'low' } } : {}),
         max_output_tokens: maxOutputTokens,
         instructions,
         input,
@@ -1366,6 +1397,15 @@ export function createTutorV2Service({
       const error = new Error(payload?.error?.message || 'OpenAI structured response failed');
       error.status = response.status;
       throw error;
+    }
+    if (payload?.status && payload.status !== 'completed') {
+      throw new Error(`OpenAI structured response did not complete (${payload.status})`);
+    }
+    const hasRefusal = Array.isArray(payload?.output) && payload.output.some(
+      (item) => Array.isArray(item?.content) && item.content.some((part) => part?.type === 'refusal')
+    );
+    if (hasRefusal) {
+      throw new Error('OpenAI structured response was refused');
     }
     const text = extractOpenAiText(payload);
     const parsed = parseStoredJson(text, null);
@@ -1640,7 +1680,7 @@ export function createTutorV2Service({
         createdAt: Date.now()
       })
       : fallbackAssessment({ turnId, activity, transcript, acoustic });
-    if (controller.mission.id.startsWith('diagnostic_')) {
+    if (controller.mission.id.startsWith('diagnostic_') || controller.mission.id.startsWith('benchmark_')) {
       assessment = normalizeTurnAssessment({
         ...assessment,
         correction: {
@@ -1726,38 +1766,6 @@ export function createTutorV2Service({
     return assessment;
   }
 
-  async function handleToolCall(controller, call) {
-    let args = {};
-    try {
-      args = JSON.parse(call.arguments || '{}');
-    } catch (error) {
-      args = {};
-    }
-    const turn = controller.recentTurns.slice().reverse().find((entry) => entry.role === 'user');
-    let result = { accepted: false, reason: 'No learner turn is available.' };
-    if (call.name === 'report_learning_observation' && turn) {
-      const assessment = await assessTurn(controller, {
-        turnId: turn.turnId,
-        transcript: turn.transcript,
-        modelObservation: args
-      });
-      result = {
-        accepted: Boolean(assessment),
-        activityState: controller.activityState,
-        correction: assessment?.correction || null
-      };
-    }
-    sendSideband(controller, {
-      type: 'conversation.item.create',
-      item: {
-        type: 'function_call_output',
-        call_id: call.call_id,
-        output: JSON.stringify(result)
-      }
-    });
-    sendSideband(controller, { type: 'response.create' });
-  }
-
   function handleSidebandMessage(controller, rawMessage) {
     let event = null;
     try {
@@ -1788,8 +1796,16 @@ export function createTutorV2Service({
     if (event.type === 'input_audio_buffer.speech_started') {
       const itemId = cleanString(event.item_id, 140) || createId('speech');
       controller.activeUserSpeechItemId = itemId;
+      const speechNow = Date.now();
+      if (controller.userSpeechWindows.size >= 50) {
+        for (const [winId, win] of controller.userSpeechWindows.entries()) {
+          if (speechNow - (win?.startedAt || 0) > 5 * 60 * 1000) {
+            controller.userSpeechWindows.delete(winId);
+          }
+        }
+      }
       controller.userSpeechWindows.set(itemId, {
-        startedAt: Date.now(),
+        startedAt: speechNow,
         stoppedAt: null,
         speechStartedDuringTutorAudio: controller.tutorAudioOutputActive
       });
@@ -1945,13 +1961,8 @@ export function createTutorV2Service({
           endedAt: Date.now()
         }), 'persist response.done turn');
       });
-      const calls = responseOutput
-        .filter((item) => item?.type === 'function_call');
-      calls.forEach((call) => runBackground(handleToolCall(controller, call), 'handle sideband tool call'));
-      if (!calls.length) {
-        controller.directorStatus = 'idle';
-        controller.processingTurnId = '';
-      }
+      controller.directorStatus = 'idle';
+      controller.processingTurnId = '';
       runBackground(persistController(controller), 'persist response.done controller');
     }
   }
@@ -2195,9 +2206,10 @@ export function createTutorV2Service({
   }
 
   async function createSession(actor, body) {
+    evictIdleControllers();
     if (reassessments.has(actor.id)) throw Object.assign(new Error('Your baseline is being re-evaluated. Please wait before starting practice.'), { status: 409 });
     if (body?.diagnostic && !body?.benchmark && !isTutorLiveModel(realtimeModel)) {
-      throw Object.assign(new Error('The adaptive baseline requires OPENAI_REALTIME_MODEL=gpt-live-1. Ordinary practice can still use the configured Realtime model.'), { status: 409 });
+      throw Object.assign(new Error('The adaptive baseline requires OPENAI_TUTOR_VOICE_MODEL=gpt-live-1 (or OPENAI_REALTIME_MODEL=gpt-live-1). Ordinary practice can still use the configured Realtime model.'), { status: 409 });
     }
     if (body?.diagnostic && body?.resumeSessionId) {
       const existing = await readController(actor.id, sanitizeId(body.resumeSessionId));
@@ -2217,6 +2229,7 @@ export function createTutorV2Service({
         profile: learning.profile, preferences: learning.preferences, mastery: learning.mastery, reviewItems: learning.reviewItems });
       existing.activityState.diagnostic = resumeDiagnostic(existing.activityState.diagnostic);
       existing.activityState.status = 'active'; existing.updatedAt = Date.now();
+      controllers.set(`${actor.id}:${existing.id}`, existing);
       await persistController(existing);
       return existing;
     }
@@ -2527,6 +2540,10 @@ export function createTutorV2Service({
         if ('previousPlan' in error) await runSqlite(workspaceDbPath, learningStore.planSql(controller.userId, controller.learningPlan)).catch(() => {});
       }
     }
+    controller.liveDirector = null;
+    controller.liveAudio?.clear?.();
+    controller.liveAudio = null;
+    controllers.delete(`${controller.userId}:${controller.id}`);
     return controller;
   }
 
@@ -2898,12 +2915,16 @@ export function createTutorV2Service({
       });
     });
     const result = sessions.sort((left, right) => right.updatedAt - left.updatedAt).slice(0, 25);
-    await Promise.all(result.filter((session) => isTutorLiveModel(session.model)).map(async (session) => {
-      session.audioClips = await readSessionAudio(userId, session.id);
-      session.turns = groupLogicalTutorTurns((await readSessionTurns(userId, session.id)).map((turn) => ({ ...turn,
-        audioClipIds: session.audioClips.filter((clip) => clip.turnId === turn.id).map((clip) => clip.id) })),
-      session.activityState.diagnostic?.exchanges);
-      session.turnCount = session.turns.filter(t => t.role === 'user').length;
+    await Promise.all(result.filter(session => !session.legacy).map(async session => {
+      const [clips, turns] = await Promise.all([
+        readSessionAudio(userId, session.id),
+        readSessionTurns(userId, session.id)
+      ]);
+      session.audioClips = clips;
+      session.turns = groupLogicalTutorTurns(attachTutorSessionAudio(turns, clips), session.activityState.diagnostic?.exchanges);
+      if (isTutorLiveModel(session.model)) {
+        session.turnCount = session.turns.filter(t => t.role === 'user').length;
+      }
     }));
     return result;
   }
@@ -3575,7 +3596,10 @@ export function createTutorV2Service({
         writeJson(res, 200, {
           session: {
             ...serializeController(controller),
-            turns: groupLogicalTutorTurns(await readSessionTurns(actor.id, controller.id), controller.activityState.diagnostic?.exchanges),
+            turns: groupLogicalTutorTurns(
+              attachTutorSessionAudio(await readSessionTurns(actor.id, controller.id), controller.liveAudioClips || []),
+              controller.activityState.diagnostic?.exchanges
+            ),
             reassessment: audit ? auditStatus : null
           }
         }, { 'Cache-Control': 'no-store' });
@@ -3800,6 +3824,7 @@ export function createTutorV2Service({
 
   async function close() {
     closing = true;
+    clearInterval(idleControllerSweepTimer);
     controllers.forEach(clearSidebandRetry);
     await Promise.allSettled(reassessments.values());
     await Promise.allSettled(Array.from(controllers.values())
@@ -3828,6 +3853,8 @@ export function createTutorV2Service({
     close,
     readProgress,
     readQuality,
-    scoreWithAzure
+    scoreWithAzure,
+    evictIdleControllers,
+    getActiveControllerCount: () => controllers.size
   };
 }

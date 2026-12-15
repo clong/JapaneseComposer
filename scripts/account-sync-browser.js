@@ -69,10 +69,12 @@ test('sign-out waits for edits, retries failed writes and restores guest audio a
   await page.reload();
   const input = page.locator('#composer-input');
   const logout = page.locator('#auth-logout');
+  const hidePage = () => page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
   await page.waitForFunction(() => document.querySelector('#composer-input').value === 'Start');
   assert.equal(await page.locator('body').getAttribute('data-theme'), 'dark');
   const firstWrite = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/workspace/document'));
   await input.fill('First');
+  await hidePage();
   await firstWrite;
   await input.fill('Latest');
   await logout.click();
@@ -109,5 +111,34 @@ test('sign-out waits for edits, retries failed writes and restores guest audio a
   assert.equal(events.length, 4);
   await Promise.all([page.waitForEvent('domcontentloaded'), logout.click()]);
   assert.deepEqual(events.slice(4), ['Before debounce', 'logout']);
+  await page.locator('#auth-google:not([hidden])').waitFor();
+
+  // A background save must use the encoded body size and retain a rejected keepalive for sign-out.
+  signedIn = true;
+  await page.reload();
+  await page.waitForFunction(() => document.querySelector('#composer-input').value === 'Start');
+  await page.evaluate(() => {
+    const send = window.fetch;
+    window.backgroundWrites = [];
+    window.fetch = async (url, options) => {
+      if (url === '/api/workspace/document' && options?.method === 'PUT') {
+        window.backgroundWrites.push(options.keepalive);
+        if (options.keepalive) throw new TypeError('Offline during background save');
+      }
+      return send(url, options);
+    };
+  });
+  const large = '語'.repeat(22000);
+  const saved = page.waitForResponse(res => res.request().method() === 'PUT' && res.url().endsWith('/workspace/document'));
+  await input.fill(large);
+  await hidePage();
+  await saved;
+  assert.equal(events.at(-1), large);
+  await input.fill('Offline edit');
+  await hidePage();
+  await page.locator('#auth-sync-status').filter({ hasText: 'Offline during background save' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.backgroundWrites), [false, true]);
+  await Promise.all([page.waitForEvent('domcontentloaded'), logout.click()]);
+  assert.deepEqual(events.slice(-2), ['Offline edit', 'logout']);
   assert.deepEqual(errors, []);
 });
